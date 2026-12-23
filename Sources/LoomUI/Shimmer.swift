@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 final class LoomShimmerLayer: CALayer {
@@ -83,14 +83,14 @@ struct LoomShimmerImageKey: Hashable {
 
 enum LoomShimmer {
     static let animationKey = "shimmer"
-    static let staticPeriod: Double = 2
+    static let staticPeriod: Double = LoomShimmerLayout.staticPeriod
     private static let lock = NSLock()
     private static var bands: [LoomShimmerImageKey: CGImage] = [:]
     private static var order: [LoomShimmerImageKey] = []
     private static var corners: [LoomShimmerCornerKey: CGImage] = [:]
     private static var outsides: [LoomShimmerOutsideKey: CGImage] = [:]
     private static var motions: [LoomShimmerMotion: CAAnimation] = [:]
-    private static let limit = 16
+    private static let limit = LoomShimmerLayout.cacheLimit
 
     static func image(_ key: LoomShimmerImageKey) -> CGImage? {
         lock.lock()
@@ -102,29 +102,24 @@ enum LoomShimmer {
         guard let made = draw(key) else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        if bands[key] == nil {
-            if order.count >= limit { bands.removeValue(forKey: order.removeFirst()) }
-            order.append(key)
-        }
-        bands[key] = made
+        LoomShimmerLayout.evictFIFO(cache: &bands, order: &order, inserting: key, value: made, limit: limit)
         return made
     }
 
     private static func draw(_ key: LoomShimmerImageKey) -> CGImage? {
-        let size = key.vertical ? CGSize(width: 16, height: key.band) : CGSize(width: key.band, height: 16)
-        let w = Int(size.width.rounded(.up)), h = Int(size.height.rounded(.up))
-        guard w > 0, h > 0, let ctx = LoomRasterSpace.context(width: w, height: h, space: key.space) else { return nil }
-        let rect = CGRect(origin: .zero, size: size)
-        ctx.translateBy(x: 0, y: size.height)
+        guard let bitmap = LoomShimmerLayout.bandBitmap(band: key.band, vertical: key.vertical),
+              let ctx = LoomRasterSpace.context(width: bitmap.width, height: bitmap.height, space: key.space) else { return nil }
+        let rect = CGRect(origin: .zero, size: bitmap.size)
+        ctx.translateBy(x: 0, y: bitmap.size.height)
         ctx.scaleBy(x: 1, y: -1)
         ctx.clear(rect)
         ctx.setFillColor(key.fill)
         ctx.fill(rect)
         ctx.clip(to: rect)
         let clear = key.shine.copy(alpha: 0) ?? key.shine
-        var locations: [CGFloat] = [0, 0.5, 1]
+        var locations = LoomShimmerLayout.gradientLocations
         guard let gradient = CGGradient(colorsSpace: key.space, colors: [clear, key.shine, clear] as CFArray, locations: &locations) else { return nil }
-        ctx.drawLinearGradient(gradient, start: .zero, end: key.vertical ? CGPoint(x: 0, y: size.height) : CGPoint(x: size.width, y: 0), options: [])
+        ctx.drawLinearGradient(gradient, start: .zero, end: bitmap.end, options: [])
         return ctx.makeImage()
     }
 
@@ -149,7 +144,7 @@ enum LoomShimmer {
         if m.isStatic {
             let g = CAAnimationGroup()
             g.animations = [a]
-            g.duration = max(staticPeriod, m.duration)
+            g.duration = LoomShimmerLayout.staticGroupDuration(m.duration)
             g.repeatCount = .infinity
             made = g
         } else {
@@ -165,11 +160,9 @@ enum LoomShimmer {
     }
 
     private static func nineSlice(radius: CGFloat, scale: CGFloat, space: CGColorSpace, draw: (CGContext, CGRect, CGFloat) -> Void) -> CGImage? {
-        let r = radius * scale
-        let c = Int(r.rounded(.up))
-        let n = 2 * c + 1
-        guard c > 0, c <= 512, let ctx = LoomRasterSpace.context(width: n, height: n, space: space) else { return nil }
-        draw(ctx, CGRect(x: 0, y: 0, width: n, height: n), r)
+        guard let slice = LoomShimmerLayout.nineSlice(radius: radius, scale: scale),
+              let ctx = LoomRasterSpace.context(width: slice.side, height: slice.side, space: space) else { return nil }
+        draw(ctx, slice.bounds, slice.radius)
         return ctx.makeImage()
     }
 
@@ -208,15 +201,13 @@ enum LoomShimmer {
     }
 
     private static func stretch(_ layer: CALayer, _ image: CGImage, scale: CGFloat) {
-        let n = CGFloat(image.width)
-        let c = (n - 1) / 2
         layer.contents = image
         layer.contentsScale = scale
-        layer.contentsCenter = CGRect(x: c / n, y: c / n, width: 1 / n, height: 1 / n)
+        layer.contentsCenter = LoomShimmerLayout.contentsCenter(pixelWidth: image.width)
     }
 
     static func applyCorner(_ host: CALayer, _ band: LoomShimmerBandLayer, radius: CGFloat, scale: CGFloat) {
-        let key = LoomShimmerCornerKey(radius: radius, scale: max(1, scale))
+        let key = LoomShimmerCornerKey(radius: radius, scale: LoomShimmerLayout.effectiveScale(scale))
         guard radius > 0, let image = cornerImage(key) else {
             if host.mask is LoomShimmerCornerMask { host.mask = nil }
             band.corner = nil
@@ -232,7 +223,7 @@ enum LoomShimmer {
     }
 
     static func applyOutside(_ host: CALayer, _ band: LoomShimmerBandLayer, color: CGColor?, radius: CGFloat, scale: CGFloat, space: CGColorSpace) {
-        let key = color.map { LoomShimmerOutsideKey(corner: LoomShimmerCornerKey(radius: radius, scale: max(1, scale)), color: $0, space: space) }
+        let key = color.map { LoomShimmerOutsideKey(corner: LoomShimmerCornerKey(radius: radius, scale: LoomShimmerLayout.effectiveScale(scale)), color: $0, space: space) }
         guard radius > 0, let key, let image = outsideImage(key) else {
             band.outside?.removeFromSuperlayer()
             band.outside = nil
