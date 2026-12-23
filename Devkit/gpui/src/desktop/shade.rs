@@ -71,6 +71,49 @@ fn lit([r, g, b, a]: Color, change: impl Fn(usize) -> f32) -> Color {
     [r, g, b, a]
 }
 
+fn clamped(pixels: &[[u8; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 4);
+    for &[r, g, b, a] in pixels {
+        out.extend([r.min(a), g.min(a), b.min(a), a]);
+    }
+    out
+}
+
+fn clamp_slice(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    for (out, &[r, g, b, a]) in dst.iter_mut().zip(src) {
+        *out = [r.min(a), g.min(a), b.min(a), a];
+    }
+}
+
+fn row_span(row: &[[u8; 4]]) -> (usize, usize) {
+    row.iter().position(|p| p[3] != 0).map_or((0, 0), |first| {
+        let last = row.iter().rposition(|p| p[3] != 0).unwrap_or(first) + 1;
+        (first, last)
+    })
+}
+
+fn opaque_center(row: &[[u8; 4]]) -> (usize, usize) {
+    let mid = row.len() / 2;
+    if row.is_empty() || row[mid][3] != 255 {
+        return (0, 0);
+    }
+    let lo = row[..mid].iter().rposition(|p| p[3] != 255).map_or(0, |i| i + 1);
+    let hi = row[mid + 1..].iter().position(|p| p[3] != 255).map_or(row.len(), |i| mid + 1 + i);
+    (lo, hi)
+}
+
+fn add_range(near: &mut [f32], source: &[f32], s_lo: usize, dx: isize, share: f32, x_lo: usize, x_hi: usize, dirty_lo: &mut usize, dirty_hi: &mut usize) {
+    if x_lo < x_hi {
+        let sx_lo = (x_lo as isize + dx) as usize - s_lo;
+        let len = x_hi - x_lo;
+        for (sum, &alpha) in near[x_lo..x_hi].iter_mut().zip(&source[sx_lo..sx_lo + len]) {
+            *sum += alpha * share;
+        }
+        *dirty_lo = (*dirty_lo).min(x_lo);
+        *dirty_hi = (*dirty_hi).max(x_hi);
+    }
+}
+
 impl Content<'_> {
     fn texel(&self, x: i32, y: i32) -> Color {
         let inside = x >= 0 && y >= 0 && (x as usize) < self.columns;
@@ -303,6 +346,16 @@ impl Shade<'_> {
         let (step, coarse, fine) = (self.number(1, 0.08), positive(self.arguments[2][0], 2.), positive(self.arguments[2][1], 4.));
         let cell: [f32; 2] = from_fn(|i| self.size[i] / grid[i]);
         let rows = self.starts.len().checked_div(self.columns).unwrap_or(0);
+        let blocks_ok = [coarse, fine].into_iter().all(|parts| {
+            parts.is_finite()
+                && cell.iter().zip(self.arguments[3]).all(|(&size, shift)| {
+                    let block = size / parts;
+                    block.is_finite() && block > 0. && (shift * block).is_finite()
+                })
+        });
+        if grid.iter().all(|v| v.is_finite()) && cell.iter().all(|v| v.is_finite() && *v > 0.) && blocks_ok {
+            return self.mosaic_spans(content, grid, cell, rows);
+        }
         content.each(|position, color| {
             let index: [f32; 2] = from_fn(|i| floor(position[i] / cell[i]).max(0.).min(grid[i] - 1.));
             let start = if rows > 0 {
@@ -327,8 +380,256 @@ impl Shade<'_> {
         })
     }
 
+    #[inline(never)]
+    fn mosaic_spans(&self, content: &Content<'_>, grid: [f32; 2], cell: [f32; 2], rows: usize) -> Vec<u8> {
+        let (step, coarse, fine) = (self.number(1, 0.08), positive(self.arguments[2][0], 2.), positive(self.arguments[2][1], 4.));
+        let point = |index: usize, axis: usize| (index as f32 + 0.5 - content.origin[axis]) / content.density[axis];
+        let cell_at = |pos: f32, axis: usize| floor(pos / cell[axis]).max(0.).min(grid[axis] - 1.);
+        let start_at = |index: f32, axis: usize, count: usize| (((index + 0.5) / grid[axis] * count as f32) as usize).min(count - 1);
+        let sample_at = |pos: f32, block: f32, shift: f32| (floor((pos - shift) / block) + 0.5) * block + shift;
+        let block_x = [cell[0] / coarse, cell[0] / fine];
+        let block_y = [cell[1] / coarse, cell[1] / fine];
+        let shift_x = [self.arguments[3][0] * block_x[0], self.arguments[3][0] * block_x[1]];
+        let shift_y = [self.arguments[3][1] * block_y[0], self.arguments[3][1] * block_y[1]];
+        let mut runs = Vec::new();
+        if rows > 0 {
+            let mut from = 0;
+            while from < content.columns {
+                let ix = cell_at(point(from, 0), 0);
+                let col = start_at(ix, 0, self.columns);
+                let mut to = from + 1;
+                while to < content.columns && cell_at(point(to, 0), 0).to_bits() == ix.to_bits() {
+                    to += 1;
+                }
+                runs.push((from, to, col));
+                from = to;
+            }
+        } else {
+            let stage = self.time / step;
+            if stage < 0. {
+                return vec![0; content.pixels.len() * 4];
+            }
+            if stage >= 2. {
+                return clamped(content.pixels);
+            }
+            runs.push((0, content.columns, 0));
+        }
+        let mut out = vec![0; content.pixels.len() * 4];
+        let pixels = out.as_chunks_mut::<4>().0;
+        let mut prev: Option<(u32, u32, u32)> = None;
+        for y in 0..content.rows {
+            let py = point(y, 1);
+            let (iy_bits, row_offset) = if rows > 0 {
+                let iy = cell_at(py, 1);
+                (iy.to_bits(), start_at(iy, 1, rows) * self.columns)
+            } else {
+                (0, 0)
+            };
+            let sy = [sample_at(py, block_y[0], shift_y[0]), sample_at(py, block_y[1], shift_y[1])];
+            let sy_bits = [sy[0].to_bits(), sy[1].to_bits()];
+            let row_start = y * content.columns;
+            let src_row = &content.pixels[row_start..row_start + content.columns];
+            let same_row = prev.filter(|&(prev_iy, _, _)| prev_iy == iy_bits);
+            for &(from, to, col) in &runs {
+                let start = if rows > 0 { self.starts[row_offset + col] } else { 0. };
+                let stage = (self.time - start) / step;
+                if stage < 0. {
+                    continue;
+                }
+                if stage >= 2. {
+                    clamp_slice(&mut pixels[row_start + from..row_start + to], &src_row[from..to]);
+                    continue;
+                }
+                let tier = usize::from(!(stage < 1.));
+                if same_row.is_some_and(|(_, c, f)| [c, f][tier] == sy_bits[tier]) {
+                    let prev_start = row_start - content.columns;
+                    pixels.copy_within(prev_start + from..prev_start + to, row_start + from);
+                    continue;
+                }
+                let (bx, shx, sample_y) = (block_x[tier], shift_x[tier], sy[tier]);
+                let line = &mut pixels[row_start..row_start + content.columns];
+                let mut x = from;
+                while x < to {
+                    let sx = sample_at(point(x, 0), bx, shx);
+                    let sx_bits = sx.to_bits();
+                    let mut end = x + 1;
+                    while end < to && sample_at(point(end, 0), bx, shx).to_bits() == sx_bits {
+                        end += 1;
+                    }
+                    let [r, g, b, a] = content.sample([sx, sample_y]).map(|v| (v * 255. + 0.5) as u8);
+                    line[x..end].fill([r.min(a), g.min(a), b.min(a), a]);
+                    x = end;
+                }
+            }
+            prev = Some((iy_bits, sy_bits[0], sy_bits[1]));
+        }
+        out
+    }
+
     fn glow(&self, content: &Content<'_>) -> Vec<u8> {
         let (light, radius, strength) = (premultiplied(self.arguments[0], WHITE), self.number(1, 6.).clamp(1., 24.), self.number(2, 0.8).clamp(0., 2.));
+        if !light.iter().all(|v| v.is_finite()) || !radius.is_finite() || !strength.is_finite() {
+            return self.glow_fallback(content, light, radius, strength);
+        }
+        if strength == 0. {
+            return clamped(content.pixels);
+        }
+        let columns = content.columns;
+        let mut opaque_rows = Vec::with_capacity(content.rows);
+        let mut all_opaque = true;
+        for row in content.pixels.chunks_exact(columns) {
+            let opaque = row.iter().all(|pixel| pixel[3] == 255);
+            opaque_rows.push(opaque);
+            all_opaque &= opaque;
+        }
+        if all_opaque {
+            return content.pixels.as_flattened().to_vec();
+        }
+        let mut taps = Vec::with_capacity(RINGS * RAYS * 4);
+        let mut total = 0.;
+        for ring in 1..=RINGS {
+            let (reach, weight) = (radius * ring as f32 / RINGS as f32, 1. - (ring - 1) as f32 * 0.3);
+            for ray in 0..RAYS {
+                let (sin, cos) = ((ray as f32 + ring as f32 * 0.5) * TAU / RAYS as f32).sin_cos();
+                let (x, y) = (cos * reach * content.density[0], sin * reach * content.density[1]);
+                let (left, top) = (floor(x), floor(y));
+                let (across, down) = (x - left, y - top);
+                let (left, top) = (left as isize, top as isize);
+                for (dx, dy, share) in [(0, 0, (1. - across) * (1. - down)), (1, 0, across * (1. - down)), (0, 1, (1. - across) * down), (1, 1, across * down)] {
+                    let share = share * weight;
+                    if !share.is_finite() {
+                        return self.glow_fallback(content, light, radius, strength);
+                    }
+                    let (Some(dx), Some(dy)) = (left.checked_add(dx), top.checked_add(dy)) else { continue };
+                    if share != 0. && dx.unsigned_abs() < columns && dy.unsigned_abs() < content.rows {
+                        taps.push((dx, dy, share));
+                    }
+                }
+                total += weight;
+            }
+        }
+        if taps.is_empty() {
+            return clamped(content.pixels);
+        }
+        taps.sort_unstable_by_key(|&(dx, dy, _)| (dy, dx));
+        let mut merged = 0;
+        for i in 0..taps.len() {
+            let (dx, dy, share) = taps[i];
+            if merged > 0 && taps[merged - 1].0 == dx && taps[merged - 1].1 == dy {
+                taps[merged - 1].2 += share;
+            } else {
+                taps[merged] = (dx, dy, share);
+                merged += 1;
+            }
+        }
+        taps.truncate(merged);
+        taps.retain(|&(_, _, share)| share != 0.);
+        if taps.is_empty() {
+            return clamped(content.pixels);
+        }
+        let factor = strength * 1.5 / total;
+        let light_scaled = light.map(|v| v * (1. / 255.));
+        let groups: Vec<_> = taps.chunk_by(|a, b| a.1 == b.1).collect();
+        const UNSEEN: u8 = 0;
+        const EMPTY: u8 = 1;
+        const READY: u8 = 2;
+        let mut row_state = vec![UNSEEN; content.rows];
+        let mut row_meta = vec![(0usize, 0usize, 0usize); content.rows];
+        let mut alphas = Vec::new();
+        let mut near = vec![0.; columns];
+        let mut out = vec![0; content.pixels.len() * 4];
+        let out_rows = out.as_chunks_mut::<4>().0.chunks_exact_mut(columns);
+        for (y, (out_row, row)) in out_rows.zip(content.pixels.chunks_exact(columns)).enumerate() {
+            if opaque_rows[y] {
+                out_row.copy_from_slice(row);
+                continue;
+            }
+            let (op_lo, op_hi) = opaque_center(row);
+            let mut dirty_lo = columns;
+            let mut dirty_hi = 0;
+            for group in &groups {
+                let dy = group[0].1;
+                let Some(from) = y.checked_add_signed(dy).filter(|from| *from < content.rows) else { continue };
+                let (s_lo, s_hi, offset) = match row_state[from] {
+                    READY => row_meta[from],
+                    EMPTY => continue,
+                    _ => {
+                        let src_row = &content.pixels[from * columns..][..columns];
+                        let (s_lo, s_hi) = if opaque_rows[from] { (0, columns) } else { row_span(src_row) };
+                        if s_lo >= s_hi {
+                            row_state[from] = EMPTY;
+                            continue;
+                        }
+                        let offset = alphas.len();
+                        alphas.extend(src_row[s_lo..s_hi].iter().map(|pixel| f32::from(pixel[3])));
+                        let meta = (s_lo, s_hi, offset);
+                        row_meta[from] = meta;
+                        row_state[from] = READY;
+                        meta
+                    }
+                };
+                let source = &alphas[offset..offset + (s_hi - s_lo)];
+                for &(dx, _, share) in *group {
+                    let x_lo = (s_lo as isize - dx).max(0) as usize;
+                    let x_hi = (s_hi as isize - dx).min(columns as isize).max(0) as usize;
+                    if op_lo < op_hi {
+                        add_range(&mut near, source, s_lo, dx, share, x_lo, x_hi.min(op_lo), &mut dirty_lo, &mut dirty_hi);
+                        add_range(&mut near, source, s_lo, dx, share, x_lo.max(op_hi), x_hi, &mut dirty_lo, &mut dirty_hi);
+                    } else {
+                        add_range(&mut near, source, s_lo, dx, share, x_lo, x_hi, &mut dirty_lo, &mut dirty_hi);
+                    }
+                }
+            }
+            let (own_lo, own_hi) = match row_state[y] {
+                READY => (row_meta[y].0, row_meta[y].1),
+                EMPTY => (0, 0),
+                _ => row_span(row),
+            };
+            let finish = |out_row: &mut [[u8; 4]], near: &mut [f32], seg_lo: usize, seg_hi: usize| {
+                let lo = dirty_lo.max(seg_lo);
+                let hi = dirty_hi.min(seg_hi);
+                if lo >= hi {
+                    let c_lo = own_lo.max(seg_lo);
+                    let c_hi = own_hi.min(seg_hi);
+                    if c_lo < c_hi {
+                        clamp_slice(&mut out_row[c_lo..c_hi], &row[c_lo..c_hi]);
+                    }
+                    return;
+                }
+                let left_lo = own_lo.max(seg_lo);
+                let left_hi = own_hi.min(lo);
+                if left_lo < left_hi {
+                    clamp_slice(&mut out_row[left_lo..left_hi], &row[left_lo..left_hi]);
+                }
+                for (out_pixel, (pixel, sum)) in out_row[lo..hi].iter_mut().zip(row[lo..hi].iter().zip(&mut near[lo..hi])) {
+                    let alpha = pixel[3];
+                    if *sum == 0. || alpha == 255 {
+                        *out_pixel = [pixel[0].min(alpha), pixel[1].min(alpha), pixel[2].min(alpha), alpha];
+                    } else {
+                        let halo = (*sum * factor).min(255.) * f32::from(255 - alpha);
+                        let [r, g, b, a]: [u8; 4] = from_fn(|i| (f32::from(pixel[i]) + light_scaled[i] * halo + 0.5) as u8);
+                        *out_pixel = [r.min(a), g.min(a), b.min(a), a];
+                    }
+                    *sum = 0.;
+                }
+                let right_lo = own_lo.max(hi);
+                let right_hi = own_hi.min(seg_hi);
+                if right_lo < right_hi {
+                    clamp_slice(&mut out_row[right_lo..right_hi], &row[right_lo..right_hi]);
+                }
+            };
+            if op_lo < op_hi {
+                finish(out_row, &mut near, 0, op_lo);
+                out_row[op_lo..op_hi].copy_from_slice(&row[op_lo..op_hi]);
+                finish(out_row, &mut near, op_hi, columns);
+            } else {
+                finish(out_row, &mut near, 0, columns);
+            }
+        }
+        out
+    }
+
+    fn glow_fallback(&self, content: &Content<'_>, light: Color, radius: f32, strength: f32) -> Vec<u8> {
         let mut taps = Vec::with_capacity(RINGS * RAYS * 4);
         let mut total = 0.;
         for ring in 1..=RINGS {
@@ -517,12 +818,169 @@ mod tests {
     }
 
     #[test]
+    fn mosaic_spans_match_per_pixel_sampling() {
+        fn reference(shade: &Shade<'_>, content: &Content<'_>) -> Vec<u8> {
+            let grid: [f32; 2] = from_fn(|i| shade.arguments[0][i].floor().max(1.));
+            let (step, coarse, fine) = (shade.number(1, 0.08), positive(shade.arguments[2][0], 2.), positive(shade.arguments[2][1], 4.));
+            let cell: [f32; 2] = from_fn(|i| shade.size[i] / grid[i]);
+            let rows = shade.starts.len().checked_div(shade.columns).unwrap_or(0);
+            content.each(|position, color| {
+                let index: [f32; 2] = from_fn(|i| floor(position[i] / cell[i]).max(0.).min(grid[i] - 1.));
+                let start = if rows > 0 {
+                    let at = |i: usize, count: usize| (((index[i] + 0.5) / grid[i] * count as f32) as usize).min(count - 1);
+                    shade.starts[at(1, rows) * shade.columns + at(0, shade.columns)]
+                } else {
+                    0.
+                };
+                let stage = (shade.time - start) / step;
+                if stage < 0. {
+                    return CLEAR;
+                }
+                if stage >= 2. {
+                    return color;
+                }
+                let parts = if stage < 1. { coarse } else { fine };
+                content.sample(from_fn(|i| {
+                    let block = cell[i] / parts;
+                    let shift = shade.arguments[3][i] * block;
+                    (floor((position[i] - shift) / block) + 0.5) * block + shift
+                }))
+            })
+        }
+        let mut rng = 91u32;
+        let starts_table = [0., 0.1, 0.25, 0.4, 0.15, 0.05, 0.3, 0.5, 0.2];
+        for (columns, rows) in [(1, 1), (3, 5), (16, 16), (32, 24), (64, 48), (127, 51)] {
+            let pixels: Vec<_> = (0..columns * rows).map(|_| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                rng.to_le_bytes()
+            }).collect();
+            for density in [[1., 1.], [2., 2.], [0.75, 1.5]] {
+                let origin = [0.3, -1.7];
+                let content = Content { pixels: &pixels, columns, rows, origin, density };
+                let size = [columns as f32 / density[0], rows as f32 / density[1]];
+                for &(starts, start_cols) in &[(&[][..], 0), (&starts_table[..], 3), (&[0.2][..], 0)] {
+                    for time in [-1., 0., 0.05, 0.2, 0.35, 0.5, 1.2, f32::NAN, f32::INFINITY] {
+                        for given in [
+                            [[4., 3., 0., 0.], [0.15, 0., 0., 0.], [2., 4., 0., 0.], [0.25, -0.5, 0., 0.]],
+                            [[1., 1., 0., 0.], [0.2, 0., 0., 0.], [3., 5., 0., 0.], [0., 0., 0., 0.]],
+                            [[f32::INFINITY, 2., 0., 0.], [0.1, 0., 0., 0.], [2., 4., 0., 0.], [0., 0., 0., 0.]],
+                            [[2., 2., 0., 0.], [0., 0., 0., 0.], [f32::NAN, f32::INFINITY, 0., 0.], [f32::NAN, 0., 0., 0.]],
+                        ] {
+                            let shade = Shade { kind: Kind::Mosaic, time, size, arguments: arguments(&given), starts, columns: start_cols, passes: &[] };
+                            assert_eq!(shade.draw(&content).unwrap(), reference(&shade, &content), "{columns}x{rows} {density:?} {time} {start_cols}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mosaic_preserves_following_blur_passes() {
+        let (columns, rows) = (32, 24);
+        let pixels: Vec<_> = (0..columns * rows).map(|i| {
+            let a = (i * 13 + 19) as u8;
+            [(i as u8).min(a), ((i * 3) as u8).min(a), ((i * 7) as u8).min(a), a]
+        }).collect();
+        let content = Content { pixels: &pixels, columns, rows, origin: [0.3, -1.7], density: [1., 2.] };
+        let size = [32., 12.];
+        let starts = [0., 0.2, 0.4, 0.1];
+        let given_args = [[2., 2., 0., 0.], [0.2, 0., 0., 0.], [2., 4., 0., 0.], [0.25, 0.5, 0., 0.]];
+        let blur = &[1.2, 0.8, 0., 0., 0., 0., 0.][..];
+        let plain = Shade { kind: Kind::Mosaic, time: 0.35, size, arguments: arguments(&given_args), starts: &starts, columns: 2, passes: &[] };
+        let shaded = plain.draw(&content).unwrap();
+        let expected = passes::draw(shaded.as_chunks().0, columns, content.origin, content.density, size, &passes::read(blur));
+        let with_pass = Shade { passes: blur, ..plain };
+        assert_eq!(with_pass.draw(&content).unwrap(), expected);
+    }
+
+    #[test]
     fn a_glow_surrounds_the_content() {
         let square = |x: usize, y: usize| if (12..20).contains(&x) && (12..20).contains(&y) { BLUE } else { EMPTY };
         let shown = draw(Kind::Glow, 0., &[[1., 0., 0., 1.], [6., 0., 0., 0.], [1., 0., 0., 0.]], &[], 32, square);
         assert_eq!((shown[16 * 32 + 16], shown[0]), (BLUE, EMPTY));
         let (near, far) = (shown[16 * 32 + 10], shown[16 * 32 + 7]);
         assert!(near[3] > far[3] && far[3] > 0 && near[0] == near[3] && near[2] == 0, "{near:?} {far:?}");
+    }
+
+    #[test]
+    fn glow_coalesced_and_sparse_matches_reference() {
+        let mut rng = 1337u32;
+        for (columns, rows) in [(1, 1), (3, 5), (16, 16), (64, 48), (127, 51)] {
+            let icon: Vec<_> = (0..columns * rows).map(|i| {
+                let (x, y) = (i % columns, i / columns);
+                if x * 4 >= columns && x * 4 < columns * 3 && y * 4 >= rows && y * 4 < rows * 3 {
+                    BLUE
+                } else {
+                    EMPTY
+                }
+            }).collect();
+            let corner: Vec<_> = (0..columns * rows).map(|i| if i == 0 { [200, 100, 50, 200] } else { EMPTY }).collect();
+            let empty = vec![EMPTY; columns * rows];
+            let opaque = vec![RED; columns * rows];
+            let rounded: Vec<_> = (0..columns * rows).map(|i| {
+                let (x, y) = (i % columns, i / columns);
+                let r = columns.min(rows) / 4;
+                let dx = if x < r { r - x } else if x >= columns - r { x + 1 - (columns - r) } else { 0 };
+                let dy = if y < r { r - y } else if y >= rows - r { y + 1 - (rows - r) } else { 0 };
+                if dx * dx + dy * dy <= r * r { [40, 80, 160, 255] } else { [255, 0, 255, 0] }
+            }).collect();
+            let holes: Vec<_> = (0..columns * rows).map(|i| {
+                let (x, y) = (i % columns, i / columns);
+                if (x == 0 || x + 1 == columns || (x == columns / 2 && y % 3 == 0)) && y % 2 == 0 {
+                    [100, 100, 100, 128]
+                } else {
+                    RED
+                }
+            }).collect();
+            let noise: Vec<_> = (0..columns * rows).map(|_| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let [r, g, b, a] = rng.to_le_bytes();
+                [r.min(a), g.min(a), b.min(a), a]
+            }).collect();
+            for (name, pixels) in [("empty", &empty), ("opaque", &opaque), ("icon", &icon), ("corner", &corner), ("rounded", &rounded), ("holes", &holes), ("noise", &noise)] {
+                for density in [[1., 1.], [2., 2.], [0.75, 1.5]] {
+                    let content = Content { pixels, columns, rows, origin: [0.; 2], density };
+                    for radius in [1., 3., 6., 18., 24.] {
+                        for strength in [0., 0.8, 2.] {
+                            let given = [[0.9, 0.4, 0.2, 1.], [radius, 0., 0., 0.], [strength, 0., 0., 0.]];
+                            let shade = Shade { kind: Kind::Glow, time: 0., size: [columns as f32, rows as f32], arguments: arguments(&given), starts: &[], columns: 0, passes: &[] };
+                            let light = premultiplied(shade.arguments[0], WHITE);
+                            let expected = shade.glow_fallback(&content, light, shade.number(1, 6.).clamp(1., 24.), shade.number(2, 0.8).clamp(0., 2.));
+                            let actual = shade.draw(&content).unwrap();
+                            assert_eq!(actual.len(), expected.len());
+                            for (idx, (a, e)) in actual.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).enumerate() {
+                                if name == "empty" || name == "opaque" || pixels[idx][3] == 255 {
+                                    assert_eq!(a, e, "{name} {columns}x{rows} {density:?} r={radius} s={strength} px={idx}");
+                                } else {
+                                    assert!((0..4).all(|c| a[c].abs_diff(e[c]) <= 1), "{name} {columns}x{rows} {density:?} r={radius} s={strength} px={idx} {a:?} != {e:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glow_preserves_following_blur_passes() {
+        let (columns, rows) = (32, 24);
+        let pixels: Vec<_> = (0..columns * rows).map(|i| {
+            let (x, y) = (i % columns, i / columns);
+            if (10..22).contains(&x) && (7..17).contains(&y) { BLUE } else { EMPTY }
+        }).collect();
+        let content = Content { pixels: &pixels, columns, rows, origin: [0., 0.], density: [1., 1.] };
+        let size = [32., 24.];
+        let given = [[1., 0.5, 0., 1.], [6., 0., 0., 0.], [1., 0., 0., 0.]];
+        let blur = &[1.5, 0.9, 0., 0., 0., 0., 0.][..];
+        let plain = Shade { kind: Kind::Glow, time: 0., size, arguments: arguments(&given), starts: &[], columns: 0, passes: &[] };
+        let light = premultiplied(plain.arguments[0], WHITE);
+        let reference = plain.glow_fallback(&content, light, 6., 1.);
+        let expected = passes::draw(reference.as_chunks().0, columns, content.origin, content.density, size, &passes::read(blur));
+        let with_pass = Shade { passes: blur, ..plain };
+        let actual = with_pass.draw(&content).unwrap();
+        assert!(actual.iter().zip(&expected).all(|(a, e)| a.abs_diff(*e) <= 1));
     }
 
     #[test]
