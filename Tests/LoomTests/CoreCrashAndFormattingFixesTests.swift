@@ -3,7 +3,7 @@ import XCTest
 @testable import LoomCompiler
 @testable import LoomCore
 
-final class PortableWave2FixesTests: XCTestCase {
+final class CoreCrashAndFormattingFixesTests: XCTestCase {
     private final class PathRecorder: LoomPathSink {
         var commands: [String] = []
         var endPoints: [CGPoint] = []
