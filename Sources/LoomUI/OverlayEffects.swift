@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 public protocol LoomOverlayEffect: AnyObject {
@@ -14,7 +14,7 @@ final class LoomOverlayLayer: CALayer {
 
 final class LoomOverlayEffects {
     let container = LoomOverlayLayer()
-    private var running: [ObjectIdentifier: (effect: LoomOverlayEffect?, layer: CALayer, finish: () -> Void)] = [:]
+    private let registry = LoomOverlayRegistry<(effect: LoomOverlayEffect?, layer: CALayer, finish: () -> Void)>()
 
     init() {
         container.anchorPoint = .zero
@@ -22,47 +22,35 @@ final class LoomOverlayEffects {
         container.masksToBounds = false
     }
 
-    var isEmpty: Bool { running.isEmpty }
-    var count: Int { running.count }
+    var isEmpty: Bool { registry.isEmpty }
+    var count: Int { registry.count }
+
+    func canAdd(limit: Int) -> Bool { registry.canAdd(limit: limit) }
 
     func add(_ effect: LoomOverlayEffect?, layer: CALayer, finish: @escaping () -> Void) -> ObjectIdentifier {
         let key = ObjectIdentifier(layer)
-        running[key] = (effect, layer, finish)
+        registry.insert((effect, layer, finish), for: key)
         container.addSublayer(layer)
         return key
     }
 
     func remove(_ key: ObjectIdentifier) {
-        guard let entry = running.removeValue(forKey: key) else { return }
+        guard let entry = registry.remove(key) else { return }
         entry.layer.removeAllAnimations()
         entry.layer.removeFromSuperlayer()
         entry.finish()
     }
 
     func removeAll() {
-        for key in Array(running.keys) { remove(key) }
+        for entry in registry.drain() {
+            entry.layer.removeAllAnimations()
+            entry.layer.removeFromSuperlayer()
+            entry.finish()
+        }
     }
 }
 
 extension LoomParabola {
-    @discardableResult
-    public static func animate(_ layer: CALayer, fromPoint: NSPoint, toPoint: NSPoint, in window: NSWindow, completion: ((Bool) -> Void)? = nil, duration: Double = 0.2) -> LoomPresentationHost {
-        let overlay = LoomPresentationHost(frame: CGRect(origin: .zero, size: window.frame.size))
-        window.contentView?.addSubview(overlay)
-        let from = overlay.convert(fromPoint, from: nil)
-        let to = overlay.convert(toPoint, from: nil)
-        layer.removeFromSuperlayer()
-        layer.frame.origin = CGPoint(x: to.x - layer.frame.width / 2, y: to.y - layer.frame.height / 2)
-        overlay.layer?.addSublayer(layer)
-        animate(layer, from: from, to: to, duration: duration) { [weak overlay] completed in
-            CATransaction.begin()
-            completion?(completed)
-            CATransaction.commit()
-            DispatchQueue.main.async { overlay?.removeFromSuperview() }
-        }
-        return overlay
-    }
-
     public static func animate(_ flying: CALayer, from: CGPoint, to: CGPoint, duration: Double, elevation: CGFloat = 50,
                                peak: Double = 2, begin: CFTimeInterval = 0, removeOnCompletion: Bool = true, completion: ((Bool) -> Void)? = nil) {
         let path = points(from: from, to: to, elevation: elevation)
@@ -103,10 +91,6 @@ extension LoomView {
         }
     }()
 
-    static var overlayReduceMotion: Bool {
-        LoomStandardLibrary.reduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
-
     private var overlayLayer: LoomOverlayEffects? {
         if let overlayState { return overlayState }
         guard let host = layer else { return nil }
@@ -117,7 +101,7 @@ extension LoomView {
         return made
     }
 
-    var overlayLimit: Int { trust == .app ? 64 : 8 }
+    var overlayLimit: Int { LoomOverlayRegistry<Never>.limit(for: trust) }
 
     var overlayEffectCount: Int { overlayState?.count ?? 0 }
 
@@ -164,17 +148,17 @@ extension LoomView {
         let options = LoomOverlayOptions(options)
         let then = LoomView.handler(options, call: call)
         updateNow()
-        guard let target = element(id: id), !target.style.hidden, let overlay = overlayLayer, overlay.count < overlayLimit else { then(); return }
+        guard let target = element(id: id), !target.style.hidden, let overlay = overlayLayer, overlay.canAdd(limit: overlayLimit) else { then(); return }
         let rect = rect(of: target)
         let size = options.size(fallback: rect.size)
-        let center = options.center(in: rect, rightToLeft: userInterfaceLayoutDirection == .rightToLeft)
+        let center = options.center(in: rect, rightToLeft: isRightToLeftLayout)
         guard size.width > 0, size.height > 0, let effect = overlayEffects?(name, size) else { then(); return }
         overlay.container.frame = layer?.bounds ?? overlay.container.frame
         let shown = effect.layer
-        shown.frame = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height)
+        shown.frame = LoomOverlayRegistry<Never>.centeredFrame(center: center, size: size)
         let key = overlay.add(effect, layer: shown, finish: then)
         effect.play { [weak overlay] in DispatchQueue.main.async { overlay?.remove(key) } }
-        finishOverlay(after: options.duration(fallback: 3)) { [weak overlay] in overlay?.remove(key) }
+        finishOverlay(after: options.duration(fallback: LoomOverlayRegistry<Never>.defaultPlayDuration)) { [weak overlay] in overlay?.remove(key) }
     }
 
     func flyOverlayEffect(_ name: String, from: Value, to id: String, options: Value, call: LoomCall) {
@@ -182,17 +166,17 @@ extension LoomView {
         let then = LoomView.handler(options, call: call)
         updateNow()
         guard !LoomView.overlayReduceMotion, let start = overlayRect(from), let target = element(id: id), !target.style.hidden,
-              let overlay = overlayLayer, overlay.count < overlayLimit else { then(); return }
+              let overlay = overlayLayer, overlay.canAdd(limit: overlayLimit) else { then(); return }
         let end = rect(of: target)
         let size = options.size(fallback: end.size)
-        let duration = options.duration(fallback: 0.2)
+        let duration = options.duration(fallback: LoomOverlayRegistry<Never>.defaultFlyDuration)
         guard duration > 0, size.width > 0, size.height > 0, let effect = overlayEffects?(name, size) else { then(); return }
         overlay.container.frame = layer?.bounds ?? overlay.container.frame
         let a = CGPoint(x: start.midX, y: start.midY), b = CGPoint(x: end.midX, y: end.midY)
         let flying = effect.layer
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        flying.frame = CGRect(x: b.x - size.width / 2, y: b.y - size.height / 2, width: size.width, height: size.height)
+        flying.frame = LoomOverlayRegistry<Never>.centeredFrame(center: b, size: size)
         let key = overlay.add(effect, layer: flying, finish: then)
         let begin = overlayBeginTime(overlay.container)
         LoomParabola.animate(flying, from: a, to: b, duration: duration, elevation: options.elevation, peak: options.scale, begin: begin, removeOnCompletion: false)

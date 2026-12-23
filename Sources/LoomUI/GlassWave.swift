@@ -165,18 +165,17 @@ final class LoomGlassWaveMask {
     }
 
     func layout(_ size: CGSize, spec: LoomGlassWaveSpec) {
-        layer.frame = CGRect(origin: .zero, size: size)
-        bar.frame = layer.frame
-        let radius = min(spec.rest, size.width) / 2
-        bar.path = CGPath(roundedRect: CGRect(x: 0, y: 0, width: size.width, height: spec.rest), cornerWidth: radius, cornerHeight: radius, transform: nil)
-        overflow.frame = CGRect(x: 0, y: spec.rest, width: size.width, height: max(0, size.height - spec.rest))
-        let edge = Double(spec.edgeInset(width: size.width))
-        overflow.locations = [0, edge * 0.5, edge, 1 - edge, 1 - edge * 0.5, 1].map { NSNumber(value: $0) }
+        let mask = LoomGlassWaveMaskLayout(size: size, spec: spec)
+        layer.frame = mask.frame
+        bar.frame = mask.frame
+        bar.path = CGPath(roundedRect: mask.barRect, cornerWidth: mask.barRadius, cornerHeight: mask.barRadius, transform: nil)
+        overflow.frame = mask.overflowRect
+        overflow.locations = mask.overflowLocations.map { NSNumber(value: $0) }
     }
 }
 
 final class GlassWaveLayer: LoomLayer {
-    static let colorDuration = 0.3
+    static let colorDuration = LoomGlassWaveColorFade.duration
     static var isActive: () -> Bool = { NSApp?.isActive ?? false }
     static var reducesMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -194,7 +193,7 @@ final class GlassWaveLayer: LoomLayer {
     private var dark = false
     private var palette: [CGColor] = []
     private var shown: [Float] = []
-    private var fade: (from: [Float], elapsed: Double)?
+    private var fade: LoomGlassWaveColorFade?
     private var stopFrames: (() -> Void)?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var heights: MTLBuffer?
@@ -237,16 +236,16 @@ final class GlassWaveLayer: LoomLayer {
         shape = nil
     }
 
-    private var mode: LoomGlassWaveMode { spec.flat ? .flat : backdrop != nil ? .glass : .plain }
+    private var mode: LoomGlassWaveMode { LoomGlassWaveState.mode(flat: spec.flat, hasBackdrop: backdrop != nil) }
     private var animates: Bool {
-        guard !spec.flat, !Self.reducesMotion() else { return false }
-        return disc.map { !$0.settled } ?? (spec.animated && Self.isActive())
+        LoomGlassWaveState.animates(spec: spec, reducesMotion: Self.reducesMotion(), discSettled: disc?.settled, isActive: Self.isActive())
     }
 
     override func configure(_ e: Element, theme: LoomTheme) {
         let next = LoomGlassWaveSpec(e.style.glassWave)
-        let fresh = model == nil || next.seed != spec.seed || next.crests != spec.crests
-        let changed = fresh || next != spec || theme.isDark != dark
+        let update = LoomGlassWaveConfigUpdate.compare(hasModel: model != nil, previous: spec, next: next, previousDark: dark, dark: theme.isDark)
+        let fresh = update.fresh
+        let changed = update.changed
         if fresh { model = LoomGlassWaveModel(crests: next.crests, seed: next.seed) }
         if next.disc == nil { disc = nil } else if disc == nil || fresh { disc = LoomGlassDiscModel(seed: next.seed) }
         disc?.setActive(next.animated)
@@ -256,7 +255,7 @@ final class GlassWaveLayer: LoomLayer {
             stack.addSublayer(content)
             addSublayer(stack)
         }
-        let resized = next.rest != spec.rest || next.disc != spec.disc
+        let resized = update.resized
         stack.mask = next.disc == nil ? shape?.layer : nil
         spec = next
         dark = theme.isDark
@@ -274,9 +273,15 @@ final class GlassWaveLayer: LoomLayer {
         }
         let recolored = colors != palette
         if recolored {
-            let animated = !palette.isEmpty && visible && !Self.reducesMotion() && frameDriver != nil
+            let animated = LoomGlassWaveState.shouldFadeColor(
+                hadPalette: !palette.isEmpty,
+                visible: visible,
+                reducesMotion: Self.reducesMotion(),
+                hasFrameDriver: frameDriver != nil,
+                hasShown: !shown.isEmpty
+            )
             palette = colors
-            fade = animated && !shown.isEmpty ? (shown, 0) : nil
+            fade = animated ? LoomGlassWaveColorFade(from: shown) : nil
         }
         refreshFrames()
         if changed || recolored { redraw() }
@@ -342,7 +347,7 @@ final class GlassWaveLayer: LoomLayer {
     }
 
     func refreshFrames() {
-        let wanted = visible && model != nil && (animates || fade != nil)
+        let wanted = LoomGlassWaveState.wantsFrames(visible: visible, hasModel: model != nil, animates: animates, hasFade: fade != nil)
         guard wanted != (stopFrames != nil) else { return }
         guard wanted, let frameDriver else {
             stopFrames?()
@@ -353,15 +358,18 @@ final class GlassWaveLayer: LoomLayer {
     }
 
     func step(_ seconds: Double) {
-        let seconds = seconds > 0 ? min(0.05, seconds) : 1 / 60
+        let seconds = LoomGlassWaveState.frameStep(seconds)
         if animates {
             if disc != nil { disc?.advance(by: CGFloat(seconds)) } else { model?.advance(by: CGFloat(seconds)) }
             if disc?.settled == true { refreshFrames() }
         }
-        if let current = fade {
-            let elapsed = current.elapsed + seconds
-            fade = elapsed >= Self.colorDuration ? nil : (current.from, elapsed)
-            if fade == nil { refreshFrames() }
+        if var current = fade {
+            if current.advance(by: seconds) {
+                fade = current
+            } else {
+                fade = nil
+                refreshFrames()
+            }
         }
         redraw()
     }
@@ -374,9 +382,7 @@ final class GlassWaveLayer: LoomLayer {
             target = palette.flatMap { LoomGlassWaveLayerColor.components($0, in: space) }
             converted = (palette, space, target)
         }
-        guard let fade, fade.from.count == target.count else { return target }
-        let k = Float(min(1, fade.elapsed / Self.colorDuration))
-        return zip(fade.from, target).map { $0 + ($1 - $0) * k }
+        return fade?.interpolate(to: target) ?? target
     }
 
     private func redraw() {
@@ -449,5 +455,34 @@ enum LoomGlassWaveLayerColor {
         case 2: return [Float(parts[0]), Float(parts[0]), Float(parts[0]), Float(parts[1])]
         default: return [0, 0, 0, 0]
         }
+    }
+}
+
+extension LoomView {
+    static var mainScreenRate: Int { NSScreen.main?.loomMaximumFramesPerSecond ?? 60 }
+    var screenRate: Int? { window?.screen?.loomMaximumFramesPerSecond }
+
+    static var overlayReduceMotion: Bool {
+        LoomStandardLibrary.reduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+}
+
+extension LoomParabola {
+    @discardableResult
+    public static func animate(_ layer: CALayer, fromPoint: NSPoint, toPoint: NSPoint, in window: NSWindow, completion: ((Bool) -> Void)? = nil, duration: Double = 0.2) -> LoomPresentationHost {
+        let overlay = LoomPresentationHost(frame: CGRect(origin: .zero, size: window.frame.size))
+        window.contentView?.addSubview(overlay)
+        let from = overlay.convert(fromPoint, from: nil)
+        let to = overlay.convert(toPoint, from: nil)
+        layer.removeFromSuperlayer()
+        layer.frame.origin = LoomOverlayRegistry<Never>.centeredFrame(center: to, size: layer.frame.size).origin
+        overlay.layer?.addSublayer(layer)
+        animate(layer, from: from, to: to, duration: duration) { [weak overlay] completed in
+            CATransaction.begin()
+            completion?(completed)
+            CATransaction.commit()
+            DispatchQueue.main.async { overlay?.removeFromSuperview() }
+        }
+        return overlay
     }
 }
