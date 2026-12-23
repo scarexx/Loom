@@ -22,8 +22,9 @@ enum LoomUnicode {
         case .emojiStripSkinTone:
             return VM.string(withoutSkinTone(text))
         case .emojiWithSkinTone:
-            guard args.count > 1, let modifier = args[1].asString, modifier.utf8.count <= VM.stringLimit else { return .null }
-            return VM.string(withSkinTone(text, modifier))
+            guard args.count > 1, let modifier = args[1].asString,
+                  let result = withSkinTone(text, modifier, limit: VM.stringLimit) else { return .null }
+            return .string(result)
         case .emojiNormalize:
             return VM.string(normalizedEmoji(text))
         default:
@@ -48,8 +49,15 @@ enum LoomUnicode {
         }))
     }
 
-    static func withSkinTone(_ text: String, _ modifier: String) -> String {
+    static func withSkinTone(_ text: String, _ modifier: String, limit: Int = VM.stringLimit) -> String? {
+        let textBytes = text.utf8.count
+        let modifierBytes = modifier.utf8.count
+        guard textBytes <= limit, modifierBytes <= limit else { return nil }
+        let joiners = text.unicodeScalars.reduce(0) { $0 + ($1 == zeroWidthJoiner ? 1 : 0) }
+        let inserts = max(1, joiners)
+        guard modifierBytes == 0 || inserts <= (limit - textBytes) / modifierBytes else { return nil }
         var result = ""
+        result.reserveCapacity(textBytes + inserts * modifierBytes)
         var installed = false
         for scalar in text.unicodeScalars {
             if scalar == zeroWidthJoiner {

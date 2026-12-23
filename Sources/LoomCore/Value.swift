@@ -97,7 +97,7 @@ public enum Value: Hashable {
         case let .bool(b): return b ? "true" : "false"
         case let .int(i): return String(i)
         case let .double(d):
-            if d.rounded() == d, abs(d) < 1e15 { return String(Int(d)) }
+            if let i = Int(exactly: d) { return String(i) }
             return String(d)
         case let .string(s): return s
         case let .spans(s): return s.string

@@ -2339,8 +2339,13 @@ struct Codegen {
                 if !rest.contains(where: { $0.label == "color" || $0.label == nil }) { props.append(Prop(.borderColor, .constant("separator"))) }
                 m.args = rest
                 if rest.isEmpty { return }
+                try modifierArguments(m, props: &props, scope: scope)
+            } else {
+                try modifierArguments(m, props: &props, scope: scope)
+                if !m.args.isEmpty, !props.contains(where: { $0.key == .borderWidth }) {
+                    props.append(Prop(.borderWidth, .constant(1)))
+                }
             }
-            try modifierArguments(m, props: &props, scope: scope)
         case "animation", "keyframes", "colorAnimation":
             if m.args.contains(where: { $0.label != nil }) {
                 return try recordModifierProp(m.name == "animation" ? .animation : (m.name == "keyframes" ? .keyframes : .colorAnimation), m, props: &props, scope: scope)

@@ -71,7 +71,15 @@ public enum LoomCounterText {
             }
             return out
         }
-        if !count.isEmpty, let r = text.range(of: count) {
+        let match: Range<String.Index>?
+        if count.isEmpty {
+            match = nil
+        } else if #available(macOS 13, iOS 16, tvOS 16, watchOS 9, *) {
+            match = text.firstRange(of: count)
+        } else {
+            match = text.range(of: count)
+        }
+        if let r = match {
             out.append(Segment(literal: String(text[..<r.lowerBound])))
             for ch in text[r] {
                 let t = String(ch)
@@ -90,11 +98,27 @@ public enum LoomCounterText {
 
     package static func isNondecreasing(from old: [Segment], to new: [Segment]) -> Bool {
         let a = number(old), b = number(new)
-        if a.places == b.places { return b.value >= a.value }
-        func scaled(_ n: (value: Int, places: Int)) -> Decimal {
-            Decimal(sign: n.value < 0 ? .minus : .plus, exponent: -n.places, significand: Decimal(n.value.magnitude))
+        let ea = compactExponent(old) - a.places
+        let eb = compactExponent(new) - b.places
+        if ea == eb { return b.value >= a.value }
+        func scaled(_ n: (value: Int, places: Int), exponent: Int) -> Decimal {
+            Decimal(sign: n.value < 0 ? .minus : .plus, exponent: exponent, significand: Decimal(n.value.magnitude))
         }
-        return scaled(b) >= scaled(a)
+        return scaled(b, exponent: eb) >= scaled(a, exponent: ea)
+    }
+
+    private static func compactExponent(_ segments: [Segment]) -> Int {
+        guard let last = segments.lastIndex(where: \.numeric) else { return 0 }
+        let suffix = segments[(last + 1)...].map(\.text).joined()
+        guard let unit = suffix.first else { return 0 }
+        if let after = suffix.dropFirst().first, after.isLetter { return 0 }
+        switch unit {
+        case "K": return 3
+        case "M": return 6
+        case "B": return 9
+        case "T": return 12
+        default: return 0
+        }
     }
 
     private static func number(_ segments: [Segment]) -> (value: Int, places: Int) {
@@ -119,10 +143,30 @@ public enum LoomCounterText {
         let first = segments.firstIndex(where: \.numeric) ?? segments.endIndex
         var prefix = segments[..<first].map(\.text).joined()
         if segments[..<first].last?.decimalSeparator == true { prefix.removeLast() }
-        let signed = prefix.reversed().drop(while: \.isCurrencySymbol)
-        guard let sign = signed.first, sign == "-" || sign == "\u{2212}" else { return (value, places) }
-        if let before = signed.dropFirst().first, before.isLetter || before.isNumber { return (value, places) }
+        var tail = prefix[...]
+        while let ch = tail.last, ch.isWhitespace || ch.isCurrencySymbol || ch == "%" || ch == "\u{066A}" || ch == "\u{2030}" || ch == "\u{0609}" || ch.unicodeScalars.allSatisfy({ $0.properties.generalCategory == .format }) {
+            tail.removeLast()
+        }
+        if let sign = tail.last, sign == "-" || sign == "\u{2212}" {
+            if let before = tail.dropLast().last, before.isLetter || before.isNumber { return (value, places) }
+            return (-value, places)
+        }
+        var token = tail
+        while let ch = token.last, !ch.isWhitespace, ch != "-", ch != "\u{2212}",
+              ch.isLetter || ch.isCurrencySymbol || ch == "." || ch == "/" || ch == "'" || ch == "\u{2019}" || ch.unicodeScalars.allSatisfy({ $0.properties.generalCategory == .format }) {
+            token.removeLast()
+        }
+        while let ch = token.last, ch.unicodeScalars.allSatisfy({ $0.properties.generalCategory == .format }) {
+            token.removeLast()
+        }
+        guard token.count < tail.count, let sign = token.last, sign == "-" || sign == "\u{2212}" else { return (value, places) }
+        if let before = token.dropLast().last, before.isLetter || before.isNumber { return (value, places) }
         return (-value, places)
+    }
+
+    private static func isGroupingSeparator(_ text: String) -> Bool {
+        guard text.count == 1, let ch = text.first else { return false }
+        return ch == "." || ch == "," || ch == "'" || ch == "\u{2019}" || ch == "\u{066C}" || ch.isWhitespace
     }
 
     private static func decimalPoint(_ segments: [Segment]) -> Int? {
@@ -131,8 +175,11 @@ public enum LoomCounterText {
         }
         guard let last = separators.last,
               separators.filter({ segments[$0].text == segments[last].text }).count == 1 else { return nil }
+        let grouped = segments.indices.dropFirst().dropLast().contains {
+            $0 < last && segments[$0].text != segments[last].text && isGroupingSeparator(segments[$0].text) && segments[$0 - 1].numeric && segments[$0 + 1].numeric
+        }
         let fractionDigits = segments[(last + 1)...].prefix(while: \.numeric).count
         let zeroWhole = segments[last - 1].text.first.flatMap(decimal) == 0 && (last < 2 || !segments[last - 2].numeric)
-        return fractionDigits != 3 || zeroWhole ? last : nil
+        return fractionDigits != 3 || zeroWhole || grouped ? last : nil
     }
 }

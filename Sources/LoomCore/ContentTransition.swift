@@ -61,14 +61,17 @@ public struct LoomContentTransition: Hashable {
     }
 
     private static func number(_ string: String) -> Double? {
-        let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scalars = string.unicodeScalars[...]
+        while let first = scalars.first, first.properties.isWhitespace || first == "\u{200E}" || first == "\u{200F}" || first == "\u{061C}" {
+            scalars.removeFirst()
+        }
         var value = 0.0, found = false
-        for scalar in text.unicodeScalars where scalar.properties.numericType == .decimal {
+        for scalar in scalars where scalar.properties.numericType == .decimal {
             value = value * 10 + (scalar.properties.numericValue ?? 0)
             found = true
         }
         guard found else { return nil }
-        return text.hasPrefix("-") || text.hasPrefix("\u{2212}") ? -value : value
+        return scalars.first == "-" || scalars.first == "\u{2212}" ? -value : value
     }
 }
 

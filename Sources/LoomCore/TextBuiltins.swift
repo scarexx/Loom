@@ -230,6 +230,9 @@ public enum LoomText {
                 if wholeMatch(in: text, at: at, length: needle.count) { return true }
             }
         }
+        if #available(macOS 13, iOS 16, tvOS 16, watchOS 9, *) {
+            return text.firstRange(of: part) != nil
+        }
         return text.contains(part)
     }
 

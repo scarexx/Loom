@@ -472,8 +472,20 @@ struct SVGBuilder {
         if let v = p["color"], !SVGBuilder.isInherit(v), let col = SVGBuilder.color(v, current: parent.color) { s.color = col }
         if let v = p["fill"], !SVGBuilder.isInherit(v), let fill = paint(v, current: s.color) { s.fill = fill }
         if let v = p["fill-opacity"], let f = SVGBuilder.fraction(v) { s.fillOpacity = f }
-        if let v = p["fill-rule"], !SVGBuilder.isInherit(v) { s.evenOdd = v.trimmingCharacters(in: .whitespaces).lowercased() == "evenodd" }
-        if let v = p["clip-rule"], !SVGBuilder.isInherit(v) { s.clipEvenOdd = v.trimmingCharacters(in: .whitespaces).lowercased() == "evenodd" }
+        if let v = p["fill-rule"], !SVGBuilder.isInherit(v) {
+            switch v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "evenodd": s.evenOdd = true
+            case "nonzero": s.evenOdd = false
+            default: break
+            }
+        }
+        if let v = p["clip-rule"], !SVGBuilder.isInherit(v) {
+            switch v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "evenodd": s.clipEvenOdd = true
+            case "nonzero": s.clipEvenOdd = false
+            default: break
+            }
+        }
         if let v = p["stroke"], !SVGBuilder.isInherit(v), let stroke = paint(v, current: s.color) { s.stroke = stroke }
         if let v = p["stroke-opacity"], let f = SVGBuilder.fraction(v) { s.strokeOpacity = f }
         if let v = p["stroke-width"], let f = length(v, axis: 2), f >= 0 { s.strokeWidth = Float(f) }
@@ -529,8 +541,11 @@ struct SVGBuilder {
         }
         if let v = p["stroke-dashoffset"], let f = length(v, axis: 2) { s.dashOffset = Float(f) }
         if let v = p["visibility"], !SVGBuilder.isInherit(v) {
-            let trimmed = v.trimmingCharacters(in: .whitespaces).lowercased()
-            s.visible = trimmed != "hidden" && trimmed != "collapse"
+            switch v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "visible": s.visible = true
+            case "hidden", "collapse": s.visible = false
+            default: break
+            }
         }
         if p["filter"].map({ $0.trimmingCharacters(in: .whitespaces).lowercased() != "none" }) == true { warn("filters are not supported and are ignored") }
         if p["mask"].map({ $0.trimmingCharacters(in: .whitespaces).lowercased() != "none" }) == true { warn("masks are not supported and are ignored") }

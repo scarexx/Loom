@@ -1806,13 +1806,16 @@ final class TextLayer: LoomLayer {
 
     private static func numericValue(_ string: NSString?) -> Double? {
         guard let string else { return nil }
-        let text = (string as String).trimmingCharacters(in: .whitespacesAndNewlines)
-        let digits = text.unicodeScalars.compactMap { scalar in
+        var scalars = (string as String).unicodeScalars[...]
+        while let first = scalars.first, first.properties.isWhitespace || first == "\u{200E}" || first == "\u{200F}" || first == "\u{061C}" {
+            scalars.removeFirst()
+        }
+        let digits = scalars.compactMap { scalar in
             scalar.properties.numericType == .decimal ? scalar.properties.numericValue : nil
         }
         guard !digits.isEmpty else { return nil }
         let value = digits.reduce(0) { $0 * 10 + $1 }
-        return text.hasPrefix("-") || text.hasPrefix("−") ? -value : value
+        return scalars.first == "-" || scalars.first == "\u{2212}" ? -value : value
     }
 
     static func contentTransition(_ name: String) -> CATransition {
