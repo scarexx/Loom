@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 @_spi(LoomBench) public enum SnapshotReplay {
@@ -134,7 +134,6 @@ final class VoiceBlobShape {
 }
 
 final class VoiceBlobLayer: LoomLayer {
-    static let segmentError: [(Int, CGFloat)] = [(2, 0.082), (3, 0.026), (4, 0.0104), (6, 0.0027), (8, 0.001)]
     static let bounceSettling: CFTimeInterval = {
         let a = CASpringAnimation()
         a.mass = CGFloat(LoomVoiceBlobSpring.appear.mass)
@@ -225,22 +224,13 @@ final class VoiceBlobLayer: LoomLayer {
         }
         let amplitude = visible.map { ($0.config.maxScale - $0.config.minScale) * max(bounds.width, bounds.height) }.max() ?? 0
         let reach = abs(delta) * amplitude
-        let segments = VoiceBlobLayer.segmentError.first { $0.1 * reach < 0.05 }?.0 ?? 8
-        let lambda = 60 * log(1 / Double(LoomVoiceBlobLevel.decay))
-        let a = lambda * settle / Double(segments)
-        let e = exp(-a)
-        let timing = CAMediaTimingFunction(controlPoints: 1.0 / 3, Float(a / (1 - e) / 3), 2.0 / 3, Float(1 - a * e / (1 - e) / 3))
-        let timings = [CAMediaTimingFunction](repeating: timing, count: segments)
-        var levels: [CGFloat] = []
-        levels.reserveCapacity(segments + 1)
-        var k: CGFloat = 1
-        for _ in 0 ... segments {
-            levels.append(level.value * k + level.target * (1 - k))
-            k *= CGFloat(e)
-        }
+        let curve = LoomVoiceBlobCurve.make(from: level.value, to: level.target, settle: settle, reach: reach)
+        let cp = curve.controlPoints
+        let timing = CAMediaTimingFunction(controlPoints: cp.c1x, cp.c1y, cp.c2x, cp.c2y)
+        let timings = [CAMediaTimingFunction](repeating: timing, count: curve.segments)
         for b in visible {
             let anim = CAKeyframeAnimation(keyPath: "transform.scale")
-            anim.values = levels.map { NSNumber(value: Double(b.config.scale($0))) }
+            anim.values = curve.levels.map { NSNumber(value: Double(b.config.scale($0))) }
             anim.timingFunctions = timings
             anim.calculationMode = .linear
             anim.duration = settle
