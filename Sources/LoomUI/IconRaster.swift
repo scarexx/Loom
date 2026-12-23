@@ -17,12 +17,16 @@ public struct LoomIconBitmap {
     }
 
     public func draw(in ctx: CGContext, rect: CGRect, tint: CGColor? = nil) {
-        guard rect.width > 0, rect.height > 0 else { return }
-        guard let fill = tint ?? color else {
-            ctx.draw(image, in: rect)
+        let fill = tint ?? color
+        switch LoomIconBitmapDrawPlan.resolveAction(rect: rect, hasFill: fill != nil, isMask: isMask) {
+        case .skip:
             return
+        case .drawImage:
+            ctx.draw(image, in: rect)
+        case .paintMask, .paintSourceIn:
+            guard let fill else { return }
+            paint(in: ctx, rect: rect, fill: fill)
         }
-        paint(in: ctx, rect: rect, fill: fill)
     }
 
     private func paint(in ctx: CGContext, rect: CGRect, fill: CGColor) {
@@ -77,9 +81,7 @@ public final class LoomIconRaster {
 
     static func mask(_ vector: LoomVector, _ prepared: VectorPrepared, width pw: Int, height ph: Int, size: CGSize) -> CGImage? {
         guard let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return nil }
-        ctx.scaleBy(x: CGFloat(pw) / size.width, y: CGFloat(ph) / size.height)
-        ctx.translateBy(x: 0, y: size.height)
-        ctx.scaleBy(x: 1, y: -1)
+        ctx.concatenate(LoomIconBitmapDrawPlan.maskTransform(pixelWidth: pw, pixelHeight: ph, size: size))
         LoomVectorRender.draw(vector, prepared, in: ctx, rect: CGRect(origin: .zero, size: size), current: LoomIconRaster.black, tint: nil)
         return ctx.makeImage()
     }
@@ -100,11 +102,10 @@ public final class LoomIconDrawing {
     }
 
     public func draw(in ctx: CGContext, rect: CGRect, flipped: Bool) {
-        guard rect.width > 0, rect.height > 0 else { return }
+        guard LoomIconBitmapDrawPlan.resolveAction(rect: rect, hasFill: false, isMask: false) != .skip else { return }
         ctx.saveGState()
         if !flipped {
-            ctx.translateBy(x: 0, y: rect.minY + rect.maxY)
-            ctx.scaleBy(x: 1, y: -1)
+            ctx.concatenate(LoomIconBitmapDrawPlan.unflippedTransform(for: rect))
         }
         LoomVectorRender.draw(vector, prepared, in: ctx, rect: rect, current: LoomIconDrawing.black, tint: nil)
         ctx.restoreGState()
@@ -273,10 +274,10 @@ final class LoomIconImage: NSImage, @unchecked Sendable {
     static func density(rect: NSRect, size: NSSize, context: NSGraphicsContext?, hints: [NSImageRep.HintKey: Any]?) -> CGFloat? {
         let device: CGAffineTransform
         if let ctm = hints?[.ctm] as? AffineTransform {
-            device = CGAffineTransform(a: ctm.m11, b: ctm.m12, c: ctm.m21, d: ctm.m22, tx: 0, ty: 0)
+            device = LoomIconBitmapDrawPlan.DeviceMatrix(a: ctm.m11, b: ctm.m12, c: ctm.m21, d: ctm.m22).transform
         } else if let ctm = hints?[.ctm] as? NSAffineTransform {
             let t = ctm.transformStruct
-            device = CGAffineTransform(a: t.m11, b: t.m12, c: t.m21, d: t.m22, tx: 0, ty: 0)
+            device = LoomIconBitmapDrawPlan.DeviceMatrix(a: t.m11, b: t.m12, c: t.m21, d: t.m22).transform
         } else if let cg = context?.cgContext {
             device = cg.userSpaceToDeviceSpaceTransform
         } else {
