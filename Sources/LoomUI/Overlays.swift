@@ -87,21 +87,17 @@ public final class LoomOverlayWindow {
     }
 
     public static func spanning(_ rects: [CGRect]) -> CGRect {
-        rects.reduce(CGRect.null) { $0.union($1) }.integral
+        OverlayWindowGeometry.spanning(rects)
     }
 
     public static var reducesMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     public static func commonScreen(_ rects: [CGRect], screens: [CGRect]? = nil) -> CGRect? {
-        guard !rects.isEmpty else { return nil }
-        let frames = screens ?? NSScreen.screens.map { $0.frame }
-        return frames.first { screen in rects.allSatisfy { screen.contains(CGPoint(x: $0.midX, y: $0.midY)) } }
+        OverlayWindowGeometry.commonScreen(rects, screens: screens ?? NSScreen.screens.map { $0.frame })
     }
 
     public static func screenFrame(spanning rects: [CGRect], margin: CGFloat = 0, screens: [CGRect]? = nil) -> CGRect? {
-        guard let screen = commonScreen(rects, screens: screens) else { return nil }
-        let frame = rects.reduce(CGRect.null) { $0.union($1) }.insetBy(dx: -margin, dy: -margin).intersection(screen)
-        return frame.isEmpty ? nil : frame
+        OverlayWindowGeometry.screenFrame(spanning: rects, margin: margin, screens: screens ?? NSScreen.screens.map { $0.frame })
     }
 
     public static func beforeNextWait(_ body: @escaping () -> Void) {
@@ -163,7 +159,7 @@ public final class LoomOverlayWindow {
         if !borrowed.contains(where: { $0.view === hosted }) {
             let siblings = hosted.superview?.subviews ?? []
             let index = siblings.firstIndex { $0 === hosted }
-            let below = index.flatMap { $0 > 0 ? siblings[$0 - 1] : nil }
+            let below = OverlayWindowGeometry.borrowedAnchorIndex(for: index).map { siblings[$0] }
             let contentWindow = hosted.window.flatMap { $0.contentView === hosted ? $0 : nil }
             borrowed.append(Borrowed(view: hosted, superview: hosted.superview, contentWindow: contentWindow, frame: hosted.frame, above: below))
             if let contentWindow {

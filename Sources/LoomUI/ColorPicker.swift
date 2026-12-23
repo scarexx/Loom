@@ -2,14 +2,6 @@ import AppKit
 import LoomCore
 
 extension LoomHSV {
-    public init?(hex: String) {
-        guard let rgb = LoomHSV.rgb(hex) else { return nil }
-        let color = NSColor(deviceRed: CGFloat((rgb >> 16) & 0xff) / 255, green: CGFloat((rgb >> 8) & 0xff) / 255, blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
-        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
-        color.getHue(&h, saturation: &s, brightness: &v, alpha: nil)
-        self.init(hue: h, saturation: s, brightness: v)
-    }
-
     public var cgColor: CGColor {
         let c = rgb
         return CGColor.loomSRGB(red: c.red, green: c.green, blue: c.blue, alpha: 1)
@@ -21,29 +13,17 @@ final class ColorPickerLayer: LoomLayer {
 
     var hsv = LoomHSV(hue: 0, saturation: 1, brightness: 1) {
         didSet {
-            guard hsv != oldValue else { return }
-            if hsv.brightness != oldValue.brightness { dirty.insert(.plane) }
-            if hsv.hue != oldValue.hue || hsv.saturation != oldValue.saturation { dirty.insert(.bar) }
-            dirty.insert(.knob)
+            let changes = ColorPickerDirty.diff(from: oldValue, to: hsv)
+            guard !changes.isEmpty else { return }
+            dirty.formUnion(changes)
             setNeedsLayout()
         }
     }
     private var configured = false
     private var applied: UInt32?
 
-    private struct Dirty: OptionSet {
-        let rawValue: Int
-        static let plane = Dirty(rawValue: 1)
-        static let bar = Dirty(rawValue: 2)
-        static let knob = Dirty(rawValue: 4)
-        static let all: Dirty = [.plane, .bar, .knob]
-    }
-
-    private struct DrawKey: Equatable {
-        var size: CGSize
-        var scale: CGFloat
-        var space: CGColorSpace
-    }
+    private typealias Dirty = ColorPickerDirty
+    private typealias DrawKey = ColorPickerDrawKey<CGColorSpace>
 
     private let plane = ColorPickerLayer.plainLayer()
     private let bar = ColorPickerLayer.plainLayer()
@@ -97,24 +77,23 @@ final class ColorPickerLayer: LoomLayer {
     func flush() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let key = DrawKey(size: bounds.size, scale: max(1, contentsScale), space: rasterSpace)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if key != drawn {
-            drawn = key
-            dirty = .all
-            plane.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, geometry.colorHeight))
-            bar.frame = geometry.barFrame
-            for l in parts where l.contentsScale != key.scale { l.contentsScale = key.scale }
-            pointer.contents = ColorPickerLayer.pointerImage(scale: key.scale, space: ColorPickerLayer.deviceSpace)
+        LoomLayerTransaction.still {
+            if key.invalidates(drawn) {
+                drawn = key
+                dirty = .all
+                plane.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, geometry.colorHeight))
+                bar.frame = geometry.barFrame
+                for l in parts where l.contentsScale != key.scale { l.contentsScale = key.scale }
+                pointer.contents = ColorPickerLayer.pointerImage(scale: key.scale, space: ColorPickerLayer.deviceSpace)
+            }
+            let background = CGColor.loomSRGB(red: hsv.brightness, green: hsv.brightness, blue: hsv.brightness, alpha: 1)
+            if backgroundColor != background { backgroundColor = background }
+            if dirty.contains(.plane) { drawPlane(key) }
+            if dirty.contains(.bar) { drawBar(key) }
+            if dirty.contains(.knob) { drawKnob(key) }
+            dirty = []
+            placeKnobs(key.scale)
         }
-        let background = NSColor(white: hsv.brightness, alpha: 1).cgColor
-        if backgroundColor != background { backgroundColor = background }
-        if dirty.contains(.plane) { drawPlane(key) }
-        if dirty.contains(.bar) { drawBar(key) }
-        if dirty.contains(.knob) { drawKnob(key) }
-        dirty = []
-        placeKnobs(key.scale)
-        CATransaction.commit()
     }
 
     private func placeKnobs(_ s: CGFloat) {
@@ -140,7 +119,7 @@ final class ColorPickerLayer: LoomLayer {
             let path = CGMutablePath()
             path.addRoundedRect(in: bounds, cornerWidth: bounds.height / 2, cornerHeight: bounds.height / 2)
             ctx.addPath(path)
-            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.setFillColor(ColorPickerLayer.white)
             ctx.fillPath()
             let inner = CGMutablePath()
             let rect = bounds.insetBy(dx: 1, dy: 1)
@@ -149,7 +128,7 @@ final class ColorPickerLayer: LoomLayer {
             ctx.clip()
             let color = LoomHSV(hue: hsv.hue, saturation: hsv.saturation, brightness: 1).cgColor
             var locations: [CGFloat] = [0, 1]
-            if let gradient = CGGradient(colorsSpace: ColorPickerLayer.deviceSpace, colors: [color, NSColor.black.cgColor] as CFArray, locations: &locations) {
+            if let gradient = CGGradient(colorsSpace: ColorPickerLayer.deviceSpace, colors: [color, ColorPickerLayer.black] as CFArray, locations: &locations) {
                 ctx.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: bounds.width, y: 0), options: [])
             }
         }
@@ -166,11 +145,11 @@ final class ColorPickerLayer: LoomLayer {
             ctx.translateBy(x: phase.x, y: phase.y)
             let bounds = CGRect(x: 0, y: 0, width: side, height: side)
             ctx.setBlendMode(.copy)
-            ctx.setFillColor(NSColor.clear.cgColor)
+            ctx.setFillColor(ColorPickerLayer.clear)
             ctx.fill(bounds)
             if let shadow { ctx.draw(shadow, in: bounds) }
             ctx.setBlendMode(.normal)
-            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.setFillColor(ColorPickerLayer.white)
             ctx.fillEllipse(in: bounds.insetBy(dx: 3, dy: 3))
             ctx.setFillColor(color)
             ctx.fillEllipse(in: bounds.insetBy(dx: 4, dy: 4))
@@ -245,8 +224,12 @@ final class ColorPickerLayer: LoomLayer {
         }
     }
 
+    static let clear = CGColor.loomSRGB(red: 0, green: 0, blue: 0, alpha: 0)
+    static let white = CGColor.loomSRGB(red: 1, green: 1, blue: 1, alpha: 1)
+    static let black = CGColor.loomSRGB(red: 0, green: 0, blue: 0, alpha: 1)
+
     static func rgb(_ v: UInt32, _ alpha: CGFloat) -> CGColor {
-        NSColor(deviceRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: alpha).cgColor
+        CGColor.loomSRGB(red: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: alpha)
     }
 
     private struct GradientKey: Hashable {
@@ -274,7 +257,7 @@ final class ColorPickerLayer: LoomLayer {
         if let hit = shadows[scale] { return hit }
         let image = render(CGSize(width: ColorPickerGeometry.knobSide, height: ColorPickerGeometry.knobSide), scale: scale, space: space) { ctx, size in
             ctx.setBlendMode(.clear)
-            ctx.setFillColor(NSColor.clear.cgColor)
+            ctx.setFillColor(clear)
             ctx.fill(CGRect(origin: .zero, size: size))
             ctx.setBlendMode(.normal)
             ctx.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 4.5, color: rgb(0x000000, 0.5))
@@ -289,12 +272,12 @@ final class ColorPickerLayer: LoomLayer {
         if let hit = pointers[scale] { return hit }
         let image = render(ColorPickerGeometry.pointerSize, scale: scale, space: space) { ctx, size in
             ctx.setBlendMode(.clear)
-            ctx.setFillColor(NSColor.clear.cgColor)
+            ctx.setFillColor(clear)
             ctx.fill(CGRect(origin: .zero, size: size))
             ctx.setBlendMode(.normal)
             let lineWidth: CGFloat = 1
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setFillColor(black)
+            ctx.setStrokeColor(white)
             ctx.setLineWidth(lineWidth)
             ctx.setLineCap(.round)
             let pointerHeight: CGFloat = 6

@@ -105,13 +105,16 @@ extension LoomView {
 
     func anchorDuringScale(_ row: Element, at center: CGFloat) {
         guard let scroll = LoomRevealFlashGeometry.scrollAncestor(row) else { return }
-        let frame = absoluteFrame(row)
-        let viewport = absoluteFrame(scroll)
-        let top = viewport.minY + scroll.contentInsetTop + frame.height / 2
-        let bottom = viewport.maxY - scroll.contentInsetBottom - frame.height / 2
-        let offset = scroll.scrollOffset.y + frame.midY - min(max(top, center), bottom)
-        let scale = renderer.scale
-        scroll.scrollOffset.y = min(max(0, (offset * scale).rounded() / scale), scroll.maxScrollOffset)
+        scroll.scrollOffset.y = RevealAnimationPlan.anchoredScrollOffset(
+            rowFrame: absoluteFrame(row),
+            viewport: absoluteFrame(scroll),
+            insetTop: scroll.contentInsetTop,
+            insetBottom: scroll.contentInsetBottom,
+            currentOffset: scroll.scrollOffset.y,
+            maxOffset: scroll.maxScrollOffset,
+            center: center,
+            scale: renderer.scale
+        )
     }
 
     private func revealMinimally(id: String, edge: LoomRevealEdge, previous: String?) {
@@ -146,7 +149,7 @@ extension LoomView {
             self.applyScroll(scroll)
         }
         if flash {
-            let pending = flashRow(row, in: scroll, delay: near ? 0 : LoomRevealMotion.duration)
+            let pending = flashRow(row, in: scroll, delay: RevealAnimationPlan.flashDelay(near: near, revealDuration: LoomRevealMotion.duration))
             if !near { layer.pendingRevealFlash = pending }
         }
     }

@@ -33,32 +33,14 @@ extension LoomRasterSpace {
     }
 }
 
-struct LoomMaterialKey: Hashable {
-    let material: Int
-    let dark: Bool
-    let reduced: Bool
-    let inactive: Bool
-    let behindWindow: Bool
-
-    init(material: Int, dark: Bool, reduced: Bool = LoomMaterialTemplates.reduceTransparency(), inactive: Bool = false, behindWindow: Bool = false) {
-        self.material = material
-        self.dark = dark
-        self.reduced = reduced
-        self.inactive = inactive
-        self.behindWindow = behindWindow
+extension LoomMaterialKey {
+    init(material: Int, dark: Bool, inactive: Bool = false, behindWindow: Bool = false) {
+        self.init(material: material, dark: dark, reduced: LoomMaterialTemplates.reduceTransparency(), inactive: inactive, behindWindow: behindWindow)
     }
 
-    var keepsWholeView: Bool { inactive || behindWindow || LoomMaterialTemplates.isFull(material) }
+    var keepsWholeView: Bool { keepsWholeView(isFull: LoomMaterialTemplates.isFull) }
 
     var blendingMode: NSVisualEffectView.BlendingMode { behindWindow ? .behindWindow : .withinWindow }
-
-    func with(inactive: Bool) -> LoomMaterialKey {
-        LoomMaterialKey(material: material, dark: dark, reduced: reduced, inactive: inactive, behindWindow: behindWindow)
-    }
-
-    var withinWindow: LoomMaterialKey {
-        LoomMaterialKey(material: material, dark: dark, reduced: reduced, inactive: inactive)
-    }
 }
 
 enum LoomMaterialTemplates {
@@ -69,38 +51,39 @@ enum LoomMaterialTemplates {
     static var missing: Set<LoomMaterialKey> = []
     static var reduceTransparency: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
 
-    static let appearanceBasedRaw = 0
-    static let lightRaw = 1
-    static let darkRaw = 2
-    static let ultraDarkRaw = 9
+    static let appearanceBasedRaw = LoomMaterialPolicy.appearanceBasedRaw
+    static let lightRaw = LoomMaterialPolicy.lightRaw
+    static let darkRaw = LoomMaterialPolicy.darkRaw
+    static let ultraDarkRaw = LoomMaterialPolicy.ultraDarkRaw
     static let menuRaw = NSVisualEffectView.Material.menu.rawValue
     static let selectionRaw = NSVisualEffectView.Material.selection.rawValue
 
     static func material(_ name: String) -> NSVisualEffectView.Material? {
-        switch name {
-        case "window": return NSVisualEffectView.Material(rawValue: appearanceBasedRaw)
-        case "light": return NSVisualEffectView.Material(rawValue: lightRaw)
-        case "ultraDark": return NSVisualEffectView.Material(rawValue: ultraDarkRaw)
-        case "dark": return NSVisualEffectView.Material(rawValue: darkRaw)
-        case "hudWindow":
+        guard let kind = LoomMaterialPolicy.materialName(name) else { return nil }
+        switch kind {
+        case .window: return NSVisualEffectView.Material(rawValue: appearanceBasedRaw)
+        case .light: return NSVisualEffectView.Material(rawValue: lightRaw)
+        case .ultraDark: return NSVisualEffectView.Material(rawValue: ultraDarkRaw)
+        case .dark: return NSVisualEffectView.Material(rawValue: darkRaw)
+        case .hudWindow:
             if #available(macOS 10.14, *) { return .hudWindow }
             return nil
-        case "titlebar": return .titlebar
-        case "menu": return .menu
-        case "popover": return .popover
-        case "selection": return .selection
-        default: return nil
+        case .titlebar: return .titlebar
+        case .menu: return .menu
+        case .popover: return .popover
+        case .selection: return .selection
         }
     }
 
-    static func isFull(_ material: Int) -> Bool { material == lightRaw || material == ultraDarkRaw || material == darkRaw || material == menuRaw || material == selectionRaw }
+    static func isFull(_ material: Int) -> Bool {
+        LoomMaterialPolicy.isFull(material, menuRaw: menuRaw, selectionRaw: selectionRaw)
+    }
 
     static func data(_ key: LoomMaterialKey) -> Data? {
         if let d = cache[key] { return d }
         guard !key.reduced, !missing.contains(key) else { return nil }
         guard let data = capture(key) else {
-            if missing.count >= 16 { missing.removeAll() }
-            missing.insert(key)
+            LoomMaterialPolicy.recordMissing(key, in: &missing)
             return nil
         }
         return data
@@ -132,8 +115,7 @@ enum LoomMaterialTemplates {
         guard alpha > 0 else { return nil }
         let color = CGColor(colorSpace: space, components: [CGFloat(pixel[0]) / 255 / alpha, CGFloat(pixel[1]) / 255 / alpha, CGFloat(pixel[2]) / 255 / alpha, 1])
         if let color {
-            if fills.count >= 16 { fills.removeAll() }
-            fills[key] = color
+            LoomMaterialPolicy.store(color, for: key, in: &fills)
         }
         return color
     }
@@ -160,8 +142,7 @@ enum LoomMaterialTemplates {
             group.sublayers = flat
             for s in flat { s.autoresizingMask = [] }
             guard let data = try? NSKeyedArchiver.archivedData(withRootObject: group, requiringSecureCoding: false) else { return nil }
-            if cache.count >= 16 { cache.removeAll() }
-            cache[key] = data
+            LoomMaterialPolicy.store(data, for: key, in: &cache)
             return data
         }
         guard let backdrop = find(view.layer) else {
@@ -178,8 +159,7 @@ enum LoomMaterialTemplates {
         backdrop.sublayers = nil
         backdrop.mask = nil
         guard let data = try? NSKeyedArchiver.archivedData(withRootObject: backdrop, requiringSecureCoding: false) else { return nil }
-        if cache.count >= 16 { cache.removeAll() }
-        cache[key] = data
+        LoomMaterialPolicy.store(data, for: key, in: &cache)
         return data
     }
 
@@ -188,8 +168,7 @@ enum LoomMaterialTemplates {
         group.autoresizingMask = []
         for s in group.sublayers ?? [] { s.autoresizingMask = [] }
         guard let data = try? NSKeyedArchiver.archivedData(withRootObject: group, requiringSecureCoding: false) else { return nil }
-        if cache.count >= 16 { cache.removeAll() }
-        cache[key] = data
+        LoomMaterialPolicy.store(data, for: key, in: &cache)
         return data
     }
 
