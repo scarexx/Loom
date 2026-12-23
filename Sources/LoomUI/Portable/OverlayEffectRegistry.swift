@@ -2,10 +2,10 @@ import Foundation
 import LoomCore
 
 final class LoomOverlayRegistry<Entry> {
-    static let appLimit = 64
-    static let untrustedLimit = 8
-    static let defaultPlayDuration: Double = 3
-    static let defaultFlyDuration: Double = 0.2
+    static var appLimit: Int { 64 }
+    static var untrustedLimit: Int { 8 }
+    static var defaultPlayDuration: Double { 3 }
+    static var defaultFlyDuration: Double { 0.2 }
 
     private var running: [ObjectIdentifier: Entry] = [:]
 

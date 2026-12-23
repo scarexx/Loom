@@ -29,8 +29,13 @@ enum LoomKeyframeSamples {
     static func circleRadii(_ widths: [Double]?, _ heights: [Double]?, size: CGSize) -> [Double]? {
         guard widths != nil || heights != nil else { return nil }
         if let widths, let heights, widths.count != heights.count { return nil }
-        return (0..<(widths?.count ?? heights?.count ?? 0)).map { index in
-            max(0, min(widths?[index] ?? Double(size.width), heights?[index] ?? Double(size.height))) / 2
+        let count = widths?.count ?? heights?.count ?? 0
+        let fallbackWidth = Double(size.width)
+        let fallbackHeight = Double(size.height)
+        return (0..<count).map { index in
+            let width = widths?[index] ?? fallbackWidth
+            let height = heights?[index] ?? fallbackHeight
+            return max(0, min(width, height)) / 2
         }
     }
 

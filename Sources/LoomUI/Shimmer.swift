@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import LoomCore
 
 final class LoomShimmerLayer: CALayer {
