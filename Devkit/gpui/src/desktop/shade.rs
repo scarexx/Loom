@@ -414,14 +414,7 @@ impl Shade<'_> {
                 content.each(|_, color| mix(color, [r * color[3], g * color[3], b * color[3], color[3]], amount))
             }
             Kind::Shimmer => self.shimmer(content),
-            Kind::Noise => {
-                let (amount, tick) = (self.number(0, 0.08).clamp(0., 1.), self.tick());
-                content.each(|position, color| {
-                    let [x, y]: [f32; 2] = from_fn(|i| floor(position[i] * content.density[i]) + tick);
-                    let grain = (random(x, y) - 0.5) * amount * color[3];
-                    lit(color, |_| grain)
-                })
-            }
+            Kind::Noise => self.noise(content),
             Kind::Wave if content.pixels.len() == 1 => self.wave_pixel(content),
             Kind::Wave if content.rows >= 2 => self.wave_columns(content),
             Kind::Wave => {
@@ -533,11 +526,85 @@ impl Shade<'_> {
         let span = (self.size[0] + self.size[1] * SLANT).max(1.);
         let turn = self.time / period;
         let band = (turn - turn.floor()) * (1. + 2. * width) - width;
-        content.each(|[x, y], color| {
-            let far = (((x + y * SLANT) / span - band).abs() / width).clamp(0., 1.);
-            let share = (1. - far * far * (3. - 2. * far)) * 0.6 * color[3];
-            lit(color, |i| light[i] * share)
-        })
+        let mut out = vec![0u8; content.pixels.len() * 4];
+        let rows = out.as_chunks_mut::<4>().0.chunks_exact_mut(content.columns);
+        let can_clip = width > 0. && width.is_finite() && band.is_finite();
+        let (x_origin, x_density) = (content.origin[0], content.density[0]);
+        let (y_origin, y_density) = (content.origin[1], content.density[1]);
+        for (row_ix, (dst_row, src_row)) in rows.zip(content.pixels.chunks_exact(content.columns)).enumerate() {
+            let y = (row_ix as f32 + 0.5 - y_origin) / y_density;
+            let (lo, hi) = if can_clip {
+                let low_x = (band - width) * span - y * SLANT;
+                let high_x = (band + width) * span - y * SLANT;
+                let lo = ((low_x * x_density + x_origin - 0.5).floor() as isize).clamp(0, content.columns as isize) as usize;
+                let hi = ((high_x * x_density + x_origin - 0.5).ceil() as isize + 1).clamp(lo as isize, content.columns as isize) as usize;
+                (lo, hi)
+            } else {
+                (0, content.columns)
+            };
+            for (dst, &pixel) in dst_row[..lo].iter_mut().zip(&src_row[..lo]) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+            for (col_ix, (dst, &pixel)) in dst_row[lo..hi].iter_mut().zip(&src_row[lo..hi]).enumerate() {
+                let a = pixel[3];
+                if a == 0 {
+                    continue;
+                }
+                let x = ((lo + col_ix) as f32 + 0.5 - x_origin) / x_density;
+                let far = (((x + y * SLANT) / span - band).abs() / width).clamp(0., 1.);
+                if far >= 1. {
+                    *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+                    continue;
+                }
+                let color = pixel.map(|v| f32::from(v) / 255.);
+                let share = (1. - far * far * (3. - 2. * far)) * 0.6 * color[3];
+                let [r, g, b, a_out] = lit(color, |i| light[i] * share).map(|v| (v * 255. + 0.5) as u8);
+                *dst = [r.min(a_out), g.min(a_out), b.min(a_out), a_out];
+            }
+            for (dst, &pixel) in dst_row[hi..].iter_mut().zip(&src_row[hi..]) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+        }
+        out
+    }
+
+    fn noise(&self, content: &Content<'_>) -> Vec<u8> {
+        let (amount, tick) = (self.number(0, 0.08).clamp(0., 1.), self.tick());
+        let mut out = vec![0u8; content.pixels.len() * 4];
+        let dst_pixels = out.as_chunks_mut::<4>().0;
+        if amount == 0. {
+            for (dst, &pixel) in dst_pixels.iter_mut().zip(content.pixels) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+            return out;
+        }
+        let x_terms: Vec<f32> = (0..content.columns)
+            .map(|col| {
+                let pos = (col as f32 + 0.5 - content.origin[0]) / content.density[0];
+                (floor(pos * content.density[0]) + tick) * 12.9898
+            })
+            .collect();
+        let rows = dst_pixels.chunks_exact_mut(content.columns);
+        for (row_ix, (dst_row, src_row)) in rows.zip(content.pixels.chunks_exact(content.columns)).enumerate() {
+            let pos_y = (row_ix as f32 + 0.5 - content.origin[1]) / content.density[1];
+            let y_term = (floor(pos_y * content.density[1]) + tick) * 78.233;
+            for ((dst, &pixel), &x_term) in dst_row.iter_mut().zip(src_row).zip(&x_terms) {
+                let a = pixel[3];
+                if a == 0 {
+                    continue;
+                }
+                let v = (x_term + y_term).sin() * 43_758.547;
+                let rnd = v - floor(v);
+                let color = pixel.map(|c| f32::from(c) / 255.);
+                let grain = (rnd - 0.5) * amount * color[3];
+                let [r, g, b, a_out] = lit(color, |_| grain).map(|c| (c * 255. + 0.5) as u8);
+                *dst = [r.min(a_out), g.min(a_out), b.min(a_out), a_out];
+            }
+        }
+        out
     }
 
     fn ripple(&self, content: &Content<'_>) -> Vec<u8> {
@@ -545,19 +612,76 @@ impl Shade<'_> {
         let origin = if given > 0. { [x, y] } else { self.size.map(|v| v / 2.) };
         let (height, frequency, decay) = (self.number(1, 12.), self.number(2, 15.), self.number(3, 8.));
         let (speed, elapsed) = (self.number(4, 1200.), self.time % self.number(5, 1.2));
-        content.map_pixels(|position, color| {
-            let away: [f32; 2] = from_fn(|i| position[i] - origin[i]);
-            let far = length(away);
-            let t = elapsed - far / speed;
-            if t <= 0. {
-                return color;
+        if !(speed > 0. && speed.is_finite() && elapsed.is_finite()) {
+            return content.map_pixels(|position, color| {
+                let away: [f32; 2] = from_fn(|i| position[i] - origin[i]);
+                let far = length(away);
+                let t = elapsed - far / speed;
+                if t <= 0. {
+                    return color;
+                }
+                let rise = (frequency * t).sin() * (-decay * t).exp();
+                let push = if far > 0. { height * rise / far } else { 0. };
+                let [r, g, b, a] = content.sample(from_fn(|i| position[i] + away[i] * push));
+                let light = 0.3 * rise * a;
+                [r + light, g + light, b + light, a].map(|v| (v * 255. + 0.5) as u8)
+            });
+        }
+        let mut out = vec![0u8; content.pixels.len() * 4];
+        let dst_pixels = out.as_chunks_mut::<4>().0;
+        if elapsed <= 0. {
+            for (dst, &pixel) in dst_pixels.iter_mut().zip(content.pixels) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
             }
-            let rise = (frequency * t).sin() * (-decay * t).exp();
-            let push = if far > 0. { height * rise / far } else { 0. };
-            let [r, g, b, a] = content.sample(from_fn(|i| position[i] + away[i] * push));
-            let light = 0.3 * rise * a;
-            [r + light, g + light, b + light, a].map(|v| (v * 255. + 0.5) as u8)
-        })
+            return out;
+        }
+        let max_r = elapsed * speed;
+        let max_r2 = max_r * max_r;
+        let (x_origin, x_density) = (content.origin[0], content.density[0]);
+        let (y_origin, y_density) = (content.origin[1], content.density[1]);
+        let rows = dst_pixels.chunks_exact_mut(content.columns);
+        for (row_ix, (dst_row, src_row)) in rows.zip(content.pixels.chunks_exact(content.columns)).enumerate() {
+            let py = (row_ix as f32 + 0.5 - y_origin) / y_density;
+            let dy = py - origin[1];
+            let dy2 = dy * dy;
+            if dy2 >= max_r2 {
+                for (dst, &pixel) in dst_row.iter_mut().zip(src_row) {
+                    let a = pixel[3];
+                    *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+                }
+                continue;
+            }
+            let span_x = (max_r2 - dy2).sqrt();
+            let lo = (((origin[0] - span_x) * x_density + x_origin - 0.5).floor() as isize).clamp(0, content.columns as isize) as usize;
+            let hi = (((origin[0] + span_x) * x_density + x_origin - 0.5).ceil() as isize + 1).clamp(lo as isize, content.columns as isize) as usize;
+            for (dst, &pixel) in dst_row[..lo].iter_mut().zip(&src_row[..lo]) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+            for (col_ix, (dst, &pixel)) in dst_row[lo..hi].iter_mut().zip(&src_row[lo..hi]).enumerate() {
+                let px = ((lo + col_ix) as f32 + 0.5 - x_origin) / x_density;
+                let dx = px - origin[0];
+                let far = (dx * dx + dy2).sqrt();
+                let t = elapsed - far / speed;
+                if t <= 0. {
+                    let a = pixel[3];
+                    *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+                    continue;
+                }
+                let rise = (frequency * t).sin() * (-decay * t).exp();
+                let push = if far > 0. { height * rise / far } else { 0. };
+                let [r, g, b, a] = content.sample([px + dx * push, py + dy * push]);
+                let light = 0.3 * rise * a;
+                let [r, g, b, a_out] = [r + light, g + light, b + light, a].map(|v| (v * 255. + 0.5) as u8);
+                *dst = [r.min(a_out), g.min(a_out), b.min(a_out), a_out];
+            }
+            for (dst, &pixel) in dst_row[hi..].iter_mut().zip(&src_row[hi..]) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+        }
+        out
     }
 
     fn mosaic(&self, content: &Content<'_>) -> Vec<u8> {
@@ -745,7 +869,33 @@ impl Shade<'_> {
 
     fn glow(&self, content: &Content<'_>) -> Vec<u8> {
         let (light, radius, strength) = (premultiplied(self.arguments[0], WHITE), self.number(1, 6.).clamp(1., 24.), self.number(2, 0.8).clamp(0., 2.));
-        let mut taps = Vec::with_capacity(RINGS * RAYS * 4);
+        let mut out = vec![0u8; content.pixels.len() * 4];
+        let dst_pixels = out.as_chunks_mut::<4>().0;
+        if strength == 0. {
+            for (dst, &pixel) in dst_pixels.iter_mut().zip(content.pixels) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+            return out;
+        }
+        let cols = content.columns;
+        let rows = content.rows;
+        let mut row_spans = Vec::with_capacity(rows);
+        let mut any_non_zero = false;
+        for row in content.pixels.chunks_exact(cols) {
+            let first = row.iter().position(|p| p[3] != 0);
+            if let Some(first) = first {
+                let end = row.iter().rposition(|p| p[3] != 0).unwrap() + 1;
+                row_spans.push((first, end));
+                any_non_zero = true;
+            } else {
+                row_spans.push((0, 0));
+            }
+        }
+        if !any_non_zero {
+            return out;
+        }
+        let mut raw_taps = Vec::with_capacity(RINGS * RAYS * 4);
         let mut total = 0.;
         for ring in 1..=RINGS {
             let (reach, weight) = (radius * ring as f32 / RINGS as f32, 1. - (ring - 1) as f32 * 0.3);
@@ -755,28 +905,162 @@ impl Shade<'_> {
                 let (left, top) = (floor(x), floor(y));
                 let (across, down) = (x - left, y - top);
                 for (dx, dy, share) in [(0, 0, (1. - across) * (1. - down)), (1, 0, across * (1. - down)), (0, 1, (1. - across) * down), (1, 1, across * down)] {
-                    taps.push((left as isize + dx, top as isize + dy, share * weight));
+                    let w = share * weight;
+                    if w != 0. {
+                        raw_taps.push((top as isize + dy, left as isize + dx, w));
+                    }
                 }
                 total += weight;
             }
         }
-        let alphas: Vec<_> = content.pixels.iter().map(|pixel| f32::from(pixel[3])).collect();
-        let mut near = vec![0.; content.columns];
-        let mut out = Vec::with_capacity(content.pixels.len() * 4);
-        for (y, row) in content.pixels.chunks_exact(content.columns).enumerate() {
-            near.fill(0.);
-            for (dx, dy, share) in &taps {
-                let Some(from) = y.checked_add_signed(*dy).filter(|from| *from < content.rows) else { continue };
-                let source = &alphas[from * content.columns..][..content.columns];
-                let (skip, start) = ((-dx).max(0) as usize, (*dx).max(0) as usize);
-                for (sum, alpha) in near.iter_mut().skip(skip).zip(source.iter().skip(start)) {
-                    *sum += alpha * share;
+        raw_taps.sort_unstable_by_key(|&(dy, dx, _)| (dy, dx));
+        let mut taps: Vec<(isize, isize, f32)> = Vec::with_capacity(raw_taps.len());
+        for (dy, dx, w) in raw_taps {
+            if let Some(last) = taps.last_mut()
+                && last.0 == dy
+                && last.1 == dx
+            {
+                last.2 += w;
+            } else {
+                taps.push((dy, dx, w));
+            }
+        }
+        let mut dy_groups: Vec<(isize, usize, usize)> = Vec::new();
+        let mut idx = 0;
+        while idx < taps.len() {
+            let dy = taps[idx].0;
+            let start = idx;
+            while idx < taps.len() && taps[idx].0 == dy {
+                idx += 1;
+            }
+            dy_groups.push((dy, start, idx));
+        }
+        let mut alphas = vec![0f32; content.pixels.len()];
+        for (y, (&(first, end), (src_row, dst_alpha))) in row_spans
+            .iter()
+            .zip(content.pixels.chunks_exact(cols).zip(alphas.chunks_exact_mut(cols)))
+            .enumerate()
+        {
+            let _ = y;
+            if first < end {
+                for (dst, pixel) in dst_alpha[first..end].iter_mut().zip(&src_row[first..end]) {
+                    *dst = f32::from(pixel[3]);
                 }
             }
-            for (pixel, near) in row.iter().zip(&near) {
-                let halo = (near / total * strength * 1.5).min(255.) * (1. - f32::from(pixel[3]) / 255.);
-                let [r, g, b, a]: [u8; 4] = from_fn(|i| (f32::from(pixel[i]) + light[i] * halo + 0.5) as u8);
-                out.extend([r.min(a), g.min(a), b.min(a), a]);
+        }
+        let halo_scale = strength * 1.5 / total;
+        let mut near = vec![0f32; cols];
+        for (y, (dst_row, src_row)) in dst_pixels.chunks_exact_mut(cols).zip(content.pixels.chunks_exact(cols)).enumerate() {
+            let mut min_dst = cols;
+            let mut max_dst = 0usize;
+            for &(dy, start, end) in &dy_groups {
+                let Some(from) = y.checked_add_signed(dy).filter(|&from| from < rows) else { continue };
+                let (s_first, s_end) = row_spans[from];
+                if s_first >= s_end {
+                    continue;
+                }
+                for &(_, dx, _) in &taps[start..end] {
+                    let lo = (s_first as isize - dx).clamp(0, cols as isize) as usize;
+                    let hi = (s_end as isize - dx).clamp(0, cols as isize) as usize;
+                    if lo < hi {
+                        min_dst = min_dst.min(lo);
+                        max_dst = max_dst.max(hi);
+                    }
+                }
+            }
+            if min_dst >= max_dst {
+                for (dst, &pixel) in dst_row.iter_mut().zip(src_row) {
+                    let a = pixel[3];
+                    *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+                }
+                continue;
+            }
+            near[min_dst..max_dst].fill(0.);
+            for &(dy, start, end) in &dy_groups {
+                let Some(from) = y.checked_add_signed(dy).filter(|&from| from < rows) else { continue };
+                let (s_first, s_end) = row_spans[from];
+                if s_first >= s_end {
+                    continue;
+                }
+                let source = &alphas[from * cols..][..cols];
+                let group = &taps[start..end];
+                let (quads, rem) = group.as_chunks::<4>();
+                for quad in quads {
+                    let mut inner_lo = 0usize;
+                    let mut inner_hi = cols;
+                    for &(_, dx, _) in quad {
+                        let lo = (s_first as isize - dx).clamp(0, cols as isize) as usize;
+                        let hi = (s_end as isize - dx).clamp(0, cols as isize) as usize;
+                        inner_lo = inner_lo.max(lo);
+                        inner_hi = inner_hi.min(hi);
+                    }
+                    if inner_lo < inner_hi {
+                        let len = inner_hi - inner_lo;
+                        let s0 = &source[(inner_lo as isize + quad[0].1) as usize..][..len];
+                        let s1 = &source[(inner_lo as isize + quad[1].1) as usize..][..len];
+                        let s2 = &source[(inner_lo as isize + quad[2].1) as usize..][..len];
+                        let s3 = &source[(inner_lo as isize + quad[3].1) as usize..][..len];
+                        let (w0, w1, w2, w3) = (quad[0].2, quad[1].2, quad[2].2, quad[3].2);
+                        for (i, sum) in near[inner_lo..inner_hi].iter_mut().enumerate() {
+                            *sum += s0[i] * w0 + s1[i] * w1 + s2[i] * w2 + s3[i] * w3;
+                        }
+                        for &(_, dx, w) in quad {
+                            let lo = (s_first as isize - dx).clamp(0, cols as isize) as usize;
+                            let hi = (s_end as isize - dx).clamp(0, cols as isize) as usize;
+                            if lo < inner_lo {
+                                let src = &source[(lo as isize + dx) as usize..];
+                                for (sum, &alpha) in near[lo..inner_lo].iter_mut().zip(src) {
+                                    *sum += alpha * w;
+                                }
+                            }
+                            if inner_hi < hi {
+                                let src = &source[(inner_hi as isize + dx) as usize..];
+                                for (sum, &alpha) in near[inner_hi..hi].iter_mut().zip(src) {
+                                    *sum += alpha * w;
+                                }
+                            }
+                        }
+                    } else {
+                        for &(_, dx, w) in quad {
+                            let lo = (s_first as isize - dx).clamp(0, cols as isize) as usize;
+                            let hi = (s_end as isize - dx).clamp(0, cols as isize) as usize;
+                            if lo < hi {
+                                let src = &source[(lo as isize + dx) as usize..];
+                                for (sum, &alpha) in near[lo..hi].iter_mut().zip(src) {
+                                    *sum += alpha * w;
+                                }
+                            }
+                        }
+                    }
+                }
+                for &(_, dx, w) in rem {
+                    let lo = (s_first as isize - dx).clamp(0, cols as isize) as usize;
+                    let hi = (s_end as isize - dx).clamp(0, cols as isize) as usize;
+                    if lo < hi {
+                        let src = &source[(lo as isize + dx) as usize..];
+                        for (sum, &alpha) in near[lo..hi].iter_mut().zip(src) {
+                            *sum += alpha * w;
+                        }
+                    }
+                }
+            }
+            for (dst, &pixel) in dst_row[..min_dst].iter_mut().zip(&src_row[..min_dst]) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+            }
+            for ((dst, &pixel), &n) in dst_row[min_dst..max_dst].iter_mut().zip(&src_row[min_dst..max_dst]).zip(&near[min_dst..max_dst]) {
+                let a = pixel[3];
+                if a == 255 || n == 0. {
+                    *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
+                } else {
+                    let halo = (n * halo_scale).min(255.) * (1. - f32::from(a) / 255.);
+                    let [r, g, b, a_out]: [u8; 4] = from_fn(|i| (f32::from(pixel[i]) + light[i] * halo + 0.5) as u8);
+                    *dst = [r.min(a_out), g.min(a_out), b.min(a_out), a_out];
+                }
+            }
+            for (dst, &pixel) in dst_row[max_dst..].iter_mut().zip(&src_row[max_dst..]) {
+                let a = pixel[3];
+                *dst = [pixel[0].min(a), pixel[1].min(a), pixel[2].min(a), a];
             }
         }
         out
@@ -1060,5 +1344,123 @@ mod tests {
         for (columns, density, origin) in [(0, 1., 0.), (3, 1., 0.), (2, 0., 0.), (2, f32::NAN, 0.), (2, 1., f32::INFINITY)] {
             assert!(shade.draw(&content(columns, density, origin)).is_none());
         }
+    }
+
+    #[test]
+    fn shimmer_noise_ripple_and_glow_match_scalar_reference() {
+        let mut s = 0x517cc1b7u32;
+        let pixels: Vec<[u8; 4]> = (0..48 * 48)
+            .map(|i| {
+                let (x, y) = (i % 48, i / 48);
+                if (10..38).contains(&x) && (12..36).contains(&y) {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let a = match s & 3 {
+                        0 => 0,
+                        1 => 255,
+                        _ => (s >> 24) as u8,
+                    };
+                    let r = (((s >> 16) as u8) as u16 * a as u16 / 255) as u8;
+                    let g = (((s >> 8) as u8) as u16 * a as u16 / 255) as u8;
+                    let b = ((s as u8) as u16 * a as u16 / 255) as u8;
+                    [r, g, b, a]
+                } else {
+                    EMPTY
+                }
+            })
+            .collect();
+        let content = Content { pixels: &pixels, columns: 48, rows: 48, origin: [1.5, -2.25], density: [1.5, 1.25] };
+
+        let sh = Shade { kind: Kind::Shimmer, time: 0.45, size: [48., 48.], arguments: arguments(&[[1., 0.9, 0.7, 1.], [0.35, 0., 0., 0.], [1.6, 0., 0., 0.]]), starts: &[], columns: 0, passes: &[] };
+        let sh_got = sh.draw(&content).unwrap();
+        let sh_want = {
+            const SLANT: f32 = 0.3;
+            let (light, width, period) = (premultiplied(sh.arguments[0], WHITE), sh.number(1, 0.35), sh.number(2, 1.6));
+            let span = (sh.size[0] + sh.size[1] * SLANT).max(1.);
+            let turn = sh.time / period;
+            let band = (turn - turn.floor()) * (1. + 2. * width) - width;
+            content.each(|[x, y], color| {
+                let far = (((x + y * SLANT) / span - band).abs() / width).clamp(0., 1.);
+                let share = (1. - far * far * (3. - 2. * far)) * 0.6 * color[3];
+                lit(color, |i| light[i] * share)
+            })
+        };
+        assert_eq!(sh_got, sh_want);
+
+        let ns = Shade { kind: Kind::Noise, time: 1.25, size: [48., 48.], arguments: arguments(&[[0.12, 0., 0., 0.]]), starts: &[], columns: 0, passes: &[] };
+        let ns_got = ns.draw(&content).unwrap();
+        let ns_want = {
+            let (amount, tick) = (ns.number(0, 0.08).clamp(0., 1.), ns.tick());
+            content.each(|position, color| {
+                let [x, y]: [f32; 2] = from_fn(|i| floor(position[i] * content.density[i]) + tick);
+                let grain = (random(x, y) - 0.5) * amount * color[3];
+                lit(color, |_| grain)
+            })
+        };
+        assert_eq!(ns_got, ns_want);
+
+        let rp = Shade { kind: Kind::Ripple, time: 0.015, size: [48., 48.], arguments: arguments(&[[20., 22., 1., 0.], [12., 0., 0., 0.], [15., 0., 0., 0.], [8., 0., 0., 0.], [1200., 0., 0., 0.], [1.2, 0., 0., 0.]]), starts: &[], columns: 0, passes: &[] };
+        let rp_got = rp.draw(&content).unwrap();
+        let rp_want = {
+            let [x, y, given, _] = rp.arguments[0];
+            let origin = if given > 0. { [x, y] } else { rp.size.map(|v| v / 2.) };
+            let (height, frequency, decay) = (rp.number(1, 12.), rp.number(2, 15.), rp.number(3, 8.));
+            let (speed, elapsed) = (rp.number(4, 1200.), rp.time % rp.number(5, 1.2));
+            content.each(|position, color| {
+                let away: [f32; 2] = from_fn(|i| position[i] - origin[i]);
+                let far = length(away);
+                let t = elapsed - far / speed;
+                if t <= 0. {
+                    return color;
+                }
+                let rise = (frequency * t).sin() * (-decay * t).exp();
+                let push = if far > 0. { height * rise / far } else { 0. };
+                let color = content.sample(from_fn(|i| position[i] + away[i] * push));
+                lit(color, |_| 0.3 * rise * color[3])
+            })
+        };
+        assert_eq!(rp_got, rp_want);
+
+        let gl = Shade { kind: Kind::Glow, time: 0., size: [48., 48.], arguments: arguments(&[[1., 0.5, 0.25, 1.], [8., 0., 0., 0.], [1.2, 0., 0., 0.]]), starts: &[], columns: 0, passes: &[] };
+        let gl_got = gl.draw(&content).unwrap();
+        let gl_want = {
+            let (light, radius, strength) = (premultiplied(gl.arguments[0], WHITE), gl.number(1, 6.).clamp(1., 24.), gl.number(2, 0.8).clamp(0., 2.));
+            let mut taps = Vec::with_capacity(RINGS * RAYS * 4);
+            let mut total = 0.;
+            for ring in 1..=RINGS {
+                let (reach, weight) = (radius * ring as f32 / RINGS as f32, 1. - (ring - 1) as f32 * 0.3);
+                for ray in 0..RAYS {
+                    let (sin, cos) = ((ray as f32 + ring as f32 * 0.5) * TAU / RAYS as f32).sin_cos();
+                    let (x, y) = (cos * reach * content.density[0], sin * reach * content.density[1]);
+                    let (left, top) = (floor(x), floor(y));
+                    let (across, down) = (x - left, y - top);
+                    for (dx, dy, share) in [(0, 0, (1. - across) * (1. - down)), (1, 0, across * (1. - down)), (0, 1, (1. - across) * down), (1, 1, across * down)] {
+                        taps.push((left as isize + dx, top as isize + dy, share * weight));
+                    }
+                    total += weight;
+                }
+            }
+            let alphas: Vec<_> = content.pixels.iter().map(|pixel| f32::from(pixel[3])).collect();
+            let mut near = vec![0.; content.columns];
+            let mut out = Vec::with_capacity(content.pixels.len() * 4);
+            for (y, row) in content.pixels.chunks_exact(content.columns).enumerate() {
+                near.fill(0.);
+                for (dx, dy, share) in &taps {
+                    let Some(from) = y.checked_add_signed(*dy).filter(|from| *from < content.rows) else { continue };
+                    let source = &alphas[from * content.columns..][..content.columns];
+                    let (skip, start) = ((-dx).max(0) as usize, (*dx).max(0) as usize);
+                    for (sum, alpha) in near.iter_mut().skip(skip).zip(source.iter().skip(start)) {
+                        *sum += alpha * share;
+                    }
+                }
+                for (pixel, near) in row.iter().zip(&near) {
+                    let halo = (near / total * strength * 1.5).min(255.) * (1. - f32::from(pixel[3]) / 255.);
+                    let [r, g, b, a]: [u8; 4] = from_fn(|i| (f32::from(pixel[i]) + light[i] * halo + 0.5) as u8);
+                    out.extend([r.min(a), g.min(a), b.min(a), a]);
+                }
+            }
+            out
+        };
+        let max_diff = gl_got.iter().zip(&gl_want).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "max_diff={max_diff}");
     }
 }
