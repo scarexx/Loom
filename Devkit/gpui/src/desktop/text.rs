@@ -216,6 +216,8 @@ struct State {
     clusters: Vec<LoomTextCluster>,
     breaks: Vec<u32>,
     features: HashMap<u32, Vec<String>>,
+    feature_cache: HashMap<(u32, bool, bool), FontFeatures>,
+    families: HashMap<Box<str>, SharedString>,
     blocks: HashMap<u32, Rc<Block>>,
     sources: HashMap<u64, Vec<u32>>,
     texts: HashMap<u64, u32>,
@@ -224,6 +226,7 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+    static LETTERS: RefCell<Letters> = RefCell::default();
 }
 
 pub fn install(system: Rc<WindowTextSystem>) {
@@ -254,6 +257,7 @@ pub fn reset() {
     STATE.with_borrow_mut(|s| {
         *s = State { system: s.system.take(), platform: s.platform.take(), features: std::mem::take(&mut s.features), next: s.next, ..State::default() };
     });
+    LETTERS.with_borrow_mut(|letters| *letters = Letters::default());
 }
 
 fn f32_key(value: f32) -> u32 {
@@ -1520,7 +1524,15 @@ impl Block {
             });
         }
         let device = window.scale_factor();
-        let count: usize = segments.iter().filter_map(|s| s.layout.as_ref()).flat_map(|layout| part.runs(layout)).map(|run| part.glyphs(run).len()).sum();
+        let mut count = 0usize;
+        'count: for s in segments {
+            for run in s.layout.iter().flat_map(|layout| part.runs(layout)) {
+                count += part.glyphs(run).len();
+                if count >= SHORT_LINE {
+                    break 'count;
+                }
+            }
+        }
         if count == 0 {
             return;
         }
@@ -1535,32 +1547,83 @@ impl Block {
                 }
             });
         }
-        let mut letters = Letters::default();
+        let mut letters = LETTERS.with_borrow_mut(std::mem::take);
+        letters.line.font_size = Pixels::ZERO;
         for s in segments {
             let Some(layout) = &s.layout else { continue };
             let size = s.styles[0].1.size * scale;
+            let uniform_color = ink.or_else(|| (s.styles.len() == 1).then(|| s.styles[0].1.color)).map(|c| c.opacity(opacity));
+            let fixed_side = px(size);
             for run in part.runs(layout) {
-                for glyphs in part.glyphs(run).chunk_by(|a, b| !zooms || a.is_emoji == b.is_emoji) {
-                    let emoji = glyphs[0].is_emoji;
-                    let side = raster_size(size, zooms, if emoji { EMOJI_STEPS } else { RASTER_STEPS }, device);
-                    if side != letters.line.font_size {
+                let run_glyphs = part.glyphs(run);
+                if run_glyphs.is_empty() {
+                    continue;
+                }
+                if !zooms {
+                    if fixed_side != letters.line.font_size {
                         letters.paint(window, cx);
-                        letters.line.font_size = side;
+                        letters.line.font_size = fixed_side;
                     }
-                    let placed = glyphs.iter().map(|glyph| {
-                        ShapedGlyph {
-                            id: glyph.id,
-                            position: s.glyph_spot(glyph, x, baseline, scale, side, device),
-                            index: letters.color(ink.unwrap_or_else(|| s.style(glyph.index).color).opacity(opacity)),
-                            is_emoji: glyph.is_emoji,
-                        }
-                    });
-                    let glyphs = placed.collect();
+                    let glyphs = if let Some(color) = uniform_color {
+                        let index = letters.color(color);
+                        run_glyphs
+                            .iter()
+                            .map(|glyph| ShapedGlyph {
+                                id: glyph.id,
+                                position: s.glyph_spot(glyph, x, baseline, scale, fixed_side, device),
+                                index,
+                                is_emoji: glyph.is_emoji,
+                            })
+                            .collect()
+                    } else {
+                        run_glyphs
+                            .iter()
+                            .map(|glyph| ShapedGlyph {
+                                id: glyph.id,
+                                position: s.glyph_spot(glyph, x, baseline, scale, fixed_side, device),
+                                index: letters.color(s.style(glyph.index).color.opacity(opacity)),
+                                is_emoji: glyph.is_emoji,
+                            })
+                            .collect()
+                    };
                     letters.line.runs.push(ShapedRun { font_id: run.font_id, glyphs });
+                } else {
+                    for chunk in run_glyphs.chunk_by(|a, b| a.is_emoji == b.is_emoji) {
+                        let emoji = chunk[0].is_emoji;
+                        let side = raster_size(size, true, if emoji { EMOJI_STEPS } else { RASTER_STEPS }, device);
+                        if side != letters.line.font_size {
+                            letters.paint(window, cx);
+                            letters.line.font_size = side;
+                        }
+                        let glyphs = if let Some(color) = uniform_color {
+                            let index = letters.color(color);
+                            chunk
+                                .iter()
+                                .map(|glyph| ShapedGlyph {
+                                    id: glyph.id,
+                                    position: s.glyph_spot(glyph, x, baseline, scale, side, device),
+                                    index,
+                                    is_emoji: glyph.is_emoji,
+                                })
+                                .collect()
+                        } else {
+                            chunk
+                                .iter()
+                                .map(|glyph| ShapedGlyph {
+                                    id: glyph.id,
+                                    position: s.glyph_spot(glyph, x, baseline, scale, side, device),
+                                    index: letters.color(s.style(glyph.index).color.opacity(opacity)),
+                                    is_emoji: glyph.is_emoji,
+                                })
+                                .collect()
+                        };
+                        letters.line.runs.push(ShapedRun { font_id: run.font_id, glyphs });
+                    }
                 }
             }
         }
         letters.paint(window, cx);
+        LETTERS.with_borrow_mut(|slot| *slot = letters);
     }
 }
 
@@ -1683,18 +1746,48 @@ fn push(text: &str, style: Style) {
 }
 
 fn text_style(family: char_p::Ref<'_>, size: f32, weight: f32, flags: u32, color: u32, gap: f32, kern: f32) -> Style {
-    let mut face: Font = font(SharedString::from(family.to_str()));
+    let family_name = family.to_str();
+    let kern = finite(kern);
+    let set = flags >> 16;
+    let tnum = flags & 8 != 0;
+    let disable_ligatures = kern != 0.;
+    let (family_shared, features) = STATE.with_borrow_mut(|s| {
+        let family_shared = if family_name == ".SystemUIFont" {
+            SharedString::new_static(".SystemUIFont")
+        } else if let Some(cached) = s.families.get(family_name) {
+            cached.clone()
+        } else {
+            let shared = SharedString::from(family_name);
+            if s.families.len() < 64 {
+                s.families.insert(family_name.into(), shared.clone());
+            }
+            shared
+        };
+        let features = if set == 0 && !tnum && !disable_ligatures && !s.features.contains_key(&0) {
+            FontFeatures::default()
+        } else {
+            let key = (set, tnum, disable_ligatures);
+            if let Some(cached) = s.feature_cache.get(&key) {
+                cached.clone()
+            } else {
+                let features = [("tnum", 1, tnum), ("liga", 0, disable_ligatures), ("clig", 0, disable_ligatures)];
+                let chosen = features.into_iter().filter(|(_, _, chosen)| *chosen).map(|(tag, value, _)| (tag, value));
+                let named = s.features.get(&set).into_iter().flatten().map(|tag| (tag.as_str(), 1));
+                let built = FontFeatures::new(chosen.chain(named).filter_map(|(tag, value)| Some((tag.parse().ok()?, value))));
+                if s.feature_cache.len() < 64 {
+                    s.feature_cache.insert(key, built.clone());
+                }
+                built
+            }
+        };
+        (family_shared, features)
+    });
+    let mut face: Font = font(family_shared);
     face.weight = FontWeight(finite(weight).clamp(100., 900.));
     if flags & 1 != 0 {
         face.style = FontStyle::Italic;
     }
-    let kern = finite(kern);
-    face.features = STATE.with_borrow(|s| {
-        let features = [("tnum", 1, flags & 8 != 0), ("liga", 0, kern != 0.), ("clig", 0, kern != 0.)];
-        let chosen = features.into_iter().filter(|(_, _, chosen)| *chosen).map(|(tag, value, _)| (tag, value));
-        let named = s.features.get(&(flags >> 16)).into_iter().flatten().map(|tag| (tag.as_str(), 1));
-        FontFeatures::new(chosen.chain(named).filter_map(|(tag, value)| Some((tag.parse().ok()?, value))))
-    });
+    face.features = features;
     Style {
         font: face,
         size: finite(size).clamp(1., 400.),
@@ -1948,7 +2041,10 @@ pub fn loom_text_break(index: u32) -> u32 {
 #[ffi_export]
 pub fn loom_text_features(set: u32, tags: char_p::Ref<'_>) {
     let tags = tags.to_str().split(',').map(str::to_owned).collect();
-    STATE.with_borrow_mut(|s| s.features.insert(set, tags));
+    STATE.with_borrow_mut(|s| {
+        s.features.insert(set, tags);
+        s.feature_cache.retain(|&(id, _, _), _| id != set);
+    });
 }
 
 #[ffi_export]

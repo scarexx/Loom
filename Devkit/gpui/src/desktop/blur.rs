@@ -34,17 +34,87 @@ pub fn reduce(source: &[[u8; 4]], size: (u32, u32), premultiplied: bool) -> (u32
     reduce_to(SOURCE_SIDE, source, size, premultiplied)
 }
 
+#[inline(always)]
+fn premultiply_channel(channel: u8, alpha: u32) -> u32 {
+    let t = u32::from(channel) * alpha + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+fn all_opaque(pixels: &[[u8; 4]]) -> bool {
+    let (chunks, rest) = pixels.as_chunks::<8>();
+    for chunk in chunks {
+        let mut mask = 0xffu8;
+        for pixel in chunk {
+            mask &= pixel[3];
+        }
+        if mask != 0xff {
+            return false;
+        }
+    }
+    rest.iter().all(|pixel| pixel[3] == 0xff)
+}
+
+#[inline(always)]
+fn add_row_premultiplied(pixels: &[[u8; 4]], lengths: &[usize], sums: &mut [[u32; 4]]) {
+    let mut rest = pixels;
+    for (&len, sum) in lengths.iter().zip(sums.iter_mut()) {
+        let (chunk, tail) = rest.split_at(len);
+        rest = tail;
+        let mut s0 = sum[0];
+        let mut s1 = sum[1];
+        let mut s2 = sum[2];
+        let mut s3 = sum[3];
+        for pixel in chunk {
+            s0 += u32::from(pixel[0]);
+            s1 += u32::from(pixel[1]);
+            s2 += u32::from(pixel[2]);
+            s3 += u32::from(pixel[3]);
+        }
+        *sum = [s0, s1, s2, s3];
+    }
+}
+
+#[inline(always)]
+fn add_row_unpremultiplied(pixels: &[[u8; 4]], lengths: &[usize], sums: &mut [[u32; 4]]) {
+    let mut rest = pixels;
+    for (&len, sum) in lengths.iter().zip(sums.iter_mut()) {
+        let (chunk, tail) = rest.split_at(len);
+        rest = tail;
+        let mut s0 = sum[0];
+        let mut s1 = sum[1];
+        let mut s2 = sum[2];
+        let mut s3 = sum[3];
+        for pixel in chunk {
+            let alpha = u32::from(pixel[3]);
+            s0 += premultiply_channel(pixel[0], alpha);
+            s1 += premultiply_channel(pixel[1], alpha);
+            s2 += premultiply_channel(pixel[2], alpha);
+            s3 += alpha;
+        }
+        *sum = [s0, s1, s2, s3];
+    }
+}
+
 pub fn reduce_to(most: u32, source: &[[u8; 4]], size: (u32, u32), premultiplied: bool) -> (u32, u32, Vec<u8>) {
     if size.0 > 0 && size.1 > 0 && size.0.max(size.1) <= most {
         let pixels = &source[..size.0 as usize * size.1 as usize];
-        let out = if premultiplied {
+        let out = if premultiplied || all_opaque(pixels) {
             pixels.as_flattened().to_vec()
         } else {
-            pixels.iter().map(|pixel| {
-                let a = u32::from(pixel[3]);
-                let channel = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
-                [channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), pixel[3]]
-            }).collect::<Vec<_>>().into_flattened()
+            pixels
+                .iter()
+                .map(|pixel| {
+                    let a = u32::from(pixel[3]);
+                    [
+                        premultiply_channel(pixel[0], a) as u8,
+                        premultiply_channel(pixel[1], a) as u8,
+                        premultiply_channel(pixel[2], a) as u8,
+                        pixel[3],
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .into_flattened()
         };
         return (size.0, size.1, out);
     }
@@ -58,36 +128,53 @@ fn reduce_pixels<const PREMULTIPLIED: bool>(most: u32, source: &[[u8; 4]], size:
         let at = |i: u32| (u64::from(i) * u64::from(side) / u64::from(count)) as usize;
         at(index)..at(index + 1)
     };
-    let columns: Vec<_> = (0..width).map(|x| span(x, width, size.0)).collect();
-    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    let lengths: Vec<usize> = (0..width).map(|x| span(x, width, size.0).len()).collect();
+    let mut out = vec![[0u8; 4]; width as usize * height as usize];
     let mut sums = vec![[0_u32; 4]; width as usize];
-    for y in 0..height {
-        let rows = span(y, height, size.1);
+    let stride = size.0 as usize;
+    let col_min = lengths.iter().copied().min().unwrap_or(0) as u32;
+    for (y, out_row) in out.chunks_exact_mut(width as usize).enumerate() {
+        let rows = span(y as u32, height, size.1);
+        let row_count = rows.len() as u32;
         sums.fill([0; 4]);
-        for row in rows.clone() {
-            let pixels = &source[row * size.0 as usize..];
-            for (column, sum) in columns.iter().zip(&mut sums) {
-                for pixel in &pixels[column.clone()] {
-                    if PREMULTIPLIED {
-                        for (total, channel) in sum.iter_mut().zip(pixel) {
-                            *total += u32::from(*channel);
-                        }
-                    } else {
-                        let alpha = u32::from(pixel[3]);
-                        for (total, channel) in sum.iter_mut().zip(&pixel[..3]) {
-                            *total += (u32::from(*channel) * alpha + 127) / 255;
-                        }
-                        sum[3] += alpha;
-                    }
-                }
+        for row in rows {
+            let pixels = &source[row * stride..row * stride + stride];
+            if PREMULTIPLIED || all_opaque(pixels) {
+                add_row_premultiplied(pixels, &lengths, &mut sums);
+            } else {
+                add_row_unpremultiplied(pixels, &lengths, &mut sums);
             }
         }
-        for (sum, column) in sums.iter().zip(&columns) {
-            let count = rows.len() as u32 * column.len() as u32;
-            out.extend(sum.map(|total| ((total + count / 2) / count.max(1)) as u8));
+        let recip_for = |count: u32| {
+            if count > 0 && count <= 65_536 { (1u64 << 40).div_ceil(u64::from(count)) } else { 0 }
+        };
+        let c0 = row_count * col_min;
+        let c1 = row_count * (col_min + 1);
+        let r0 = recip_for(c0);
+        let r1 = recip_for(c1);
+        for ((dst, sum), &len) in out_row.iter_mut().zip(&sums).zip(&lengths) {
+            let count = (row_count * len as u32).max(1);
+            let recip = if count == c0 {
+                r0
+            } else if count == c1 {
+                r1
+            } else {
+                recip_for(count)
+            };
+            let half = count / 2;
+            if recip != 0 {
+                *dst = [
+                    ((u64::from(sum[0] + half) * recip) >> 40) as u8,
+                    ((u64::from(sum[1] + half) * recip) >> 40) as u8,
+                    ((u64::from(sum[2] + half) * recip) >> 40) as u8,
+                    ((u64::from(sum[3] + half) * recip) >> 40) as u8,
+                ];
+            } else {
+                *dst = sum.map(|total| ((total + half) / count) as u8);
+            }
         }
     }
-    (width, height, out)
+    (width, height, out.into_flattened())
 }
 
 fn overlap(low: f32, high: f32, index: usize) -> f32 {
@@ -620,5 +707,49 @@ mod tests {
         assert_eq!(pixels[511 * 4..512 * 4], [0, 0, 100, 255]);
         assert_eq!(reduce(&source[..6], (3, 2), true).2, source[..6].as_flattened());
         assert_eq!(reduce(&[[255, 100, 0, 128]], (1, 1), false).2, [128, 50, 0, 128]);
+    }
+
+    #[test]
+    fn divisionless_premultiply_and_reduce_match_reference() {
+        for c in 0..=255u8 {
+            for a in 0..=255u32 {
+                assert_eq!(premultiply_channel(c, a), (u32::from(c) * a + 127) / 255);
+            }
+        }
+        let source: Vec<[u8; 4]> = (0..137 * 89)
+            .map(|i: usize| [(i.wrapping_mul(37)) as u8, (i.wrapping_mul(73) + 11) as u8, (i.wrapping_mul(113) + 29) as u8, (i.wrapping_mul(19)) as u8])
+            .collect();
+        for premultiplied in [true, false] {
+            let (width, height, got) = reduce_to(43, &source, (137, 89), premultiplied);
+            let mut expected = Vec::with_capacity(width as usize * height as usize * 4);
+            for y in 0..height {
+                let r0 = (u64::from(y) * 89 / u64::from(height)) as usize;
+                let r1 = (u64::from(y + 1) * 89 / u64::from(height)) as usize;
+                for x in 0..width {
+                    let c0 = (u64::from(x) * 137 / u64::from(width)) as usize;
+                    let c1 = (u64::from(x + 1) * 137 / u64::from(width)) as usize;
+                    let mut sum = [0u32; 4];
+                    for row in r0..r1 {
+                        for col in c0..c1 {
+                            let p = source[row * 137 + col];
+                            if premultiplied {
+                                for k in 0..4 {
+                                    sum[k] += u32::from(p[k]);
+                                }
+                            } else {
+                                let a = u32::from(p[3]);
+                                for k in 0..3 {
+                                    sum[k] += (u32::from(p[k]) * a + 127) / 255;
+                                }
+                                sum[3] += a;
+                            }
+                        }
+                    }
+                    let count = ((r1 - r0) * (c1 - c0)) as u32;
+                    expected.extend(sum.map(|total| ((total + count / 2) / count.max(1)) as u8));
+                }
+            }
+            assert_eq!(got, expected);
+        }
     }
 }
