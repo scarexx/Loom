@@ -200,10 +200,20 @@ pub struct Program {
     pub cost: u64,
 }
 
+const VARYING: u8 = 0;
+const ROWS: u8 = 1;
+const UNIFORM: u8 = 2;
+
+#[inline(always)]
+fn splat_rows(top: u32, bottom: u32) -> Lane {
+    [top, top, top, top, top, top, top, top, bottom, bottom, bottom, bottom, bottom, bottom, bottom, bottom]
+}
+
 struct Machine<'a> {
     program: &'a Program,
     content: Option<&'a Content<'a>>,
     registers: Vec<Lane>,
+    uniform: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -271,7 +281,12 @@ impl Program {
     }
 
     fn machine<'a>(&'a self, frame: &Frame, grid: &Grid, content: Option<&'a Content<'a>>) -> Machine<'a> {
-        let mut machine = Machine { program: self, content, registers: vec![[0; LANES]; self.registers] };
+        let mut machine = Machine {
+            program: self,
+            content,
+            registers: vec![[0; LANES]; self.registers],
+            uniform: vec![UNIFORM; self.registers],
+        };
         let target: [f32; 2] = from_fn(|i| (frame.size[i] * grid.density[i]).ceil());
         let steady = frame.size.into_iter().chain([frame.time, grid.density[0]]).chain(target).chain(frame.arguments.into_iter().flatten());
         for (register, value) in machine.registers[6..INPUTS].iter_mut().zip(steady) {
@@ -313,21 +328,39 @@ impl Program {
 impl Machine<'_> {
     fn rows(&mut self, grid: &Grid, top: usize, out: &mut [[u8; 4]], each: &impl Fn(Color) -> [u8; 4]) {
         let place = |index: usize, axis: usize| (index as f32 + 0.5 - grid.origin[axis]) / grid.density[axis];
+        let y_lane = splat_rows(place(top, 1).to_bits(), place(top + 1, 1).to_bits());
+        let last_function = self.program.functions.len() - 1;
+        let width = self.program.width;
+        let result_base = self.program.result;
+        let has_second_row = out.len() >= grid.columns * 2;
         for left in (0..grid.columns).step_by(ACROSS) {
-            self.registers[0] = from_fn(|lane| place(left + lane % ACROSS, 0).to_bits());
-            self.registers[1] = from_fn(|lane| place(top + lane / ACROSS, 1).to_bits());
+            let xs: [u32; ACROSS] = from_fn(|dx| place(left + dx, 0).to_bits());
+            self.registers[0] = [
+                xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7],
+                xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7],
+            ];
+            self.uniform[0] = VARYING;
+            self.registers[1] = y_lane;
+            self.uniform[1] = ROWS;
             if let Some(content) = self.content {
                 let colors: [Color; LANES] = from_fn(|lane| content.pixel(left + lane % ACROSS, top + lane / ACROSS));
                 for (i, register) in self.registers[2..6].iter_mut().enumerate() {
                     *register = from_fn(|lane| colors[lane][i].to_bits());
                 }
+                self.uniform[2..6].fill(VARYING);
             }
-            self.call(self.program.functions.len() - 1, ALL);
-            let result: [Lane; 4] = from_fn(|i| if i < self.program.width { self.registers[self.program.result + i] } else { [0; LANES] });
-            for lane in 0..LANES {
-                let (x, y) = (left + lane % ACROSS, lane / ACROSS);
-                if x < grid.columns && let Some(pixel) = out.get_mut(y * grid.columns + x) {
-                    *pixel = each(from_fn(|i| f(result[i][lane])));
+            self.call(last_function, ALL);
+            let result: [Lane; 4] = from_fn(|i| if i < width { self.registers[result_base + i] } else { [0; LANES] });
+            let cols = (grid.columns - left).min(ACROSS);
+            let top_row = &mut out[left..left + cols];
+            for dx in 0..cols {
+                top_row[dx] = each([f(result[0][dx]), f(result[1][dx]), f(result[2][dx]), f(result[3][dx])]);
+            }
+            if has_second_row {
+                let bottom_row = &mut out[grid.columns + left..grid.columns + left + cols];
+                for dx in 0..cols {
+                    let lane = ACROSS + dx;
+                    bottom_row[dx] = each([f(result[0][lane]), f(result[1][lane]), f(result[2][lane]), f(result[3][lane])]);
                 }
             }
         }
@@ -338,20 +371,37 @@ impl Machine<'_> {
         self.block(&program.functions[index], active, &mut Loops::default());
     }
 
+    #[inline(always)]
     fn mask(&self, register: usize) -> u16 {
-        self.registers[register].iter().enumerate().fold(0, |mask, (lane, v)| mask | u16::from(f(*v) != 0.) << lane)
+        let values = self.registers[register];
+        match self.uniform[register] {
+            UNIFORM => if f(values[0]) != 0. { ALL } else { 0 },
+            ROWS => {
+                let top = if f(values[0]) != 0. { 0x00ff } else { 0 };
+                let bottom = if f(values[ACROSS]) != 0. { 0xff00 } else { 0 };
+                top | bottom
+            }
+            _ => values.iter().enumerate().fold(0, |mask, (lane, v)| mask | u16::from(f(*v) != 0.) << lane),
+        }
     }
 
-    fn put(&mut self, target: usize, value: Lane, active: u16) {
+    #[inline(always)]
+    fn put(&mut self, target: usize, value: Lane, kind: u8, active: u16) {
         let held = &mut self.registers[target];
         if active == ALL {
             *held = value;
+            self.uniform[target] = kind;
         } else {
             for lane in 0..LANES {
                 if active >> lane & 1 == 1 {
                     held[lane] = value[lane];
                 }
             }
+            self.uniform[target] = if (active == 0x00ff || active == 0xff00) && kind >= ROWS && self.uniform[target] >= ROWS {
+                ROWS
+            } else {
+                VARYING
+            };
         }
     }
 
@@ -372,7 +422,7 @@ impl Machine<'_> {
                         if active == 0 {
                             break;
                         }
-                        self.put(*slot, [start.wrapping_add((i as i32).wrapping_mul(*step)) as u32; LANES], active);
+                        self.put(*slot, [start.wrapping_add((i as i32).wrapping_mul(*step)) as u32; LANES], UNIFORM, active);
                         active = self.block(body, active, &mut own) | take(&mut own.next);
                     }
                     active |= own.left;
@@ -392,31 +442,66 @@ impl Machine<'_> {
         active
     }
 
+    #[inline(always)]
     fn one(&mut self, step: &Step, change: impl Fn(u32) -> u32) {
         for i in 0..step.count {
-            let a = self.registers[step.from[0] + i * step.strides[0]];
-            self.registers[step.target + i] = a.map(&change);
+            let src = step.from[0] + i * step.strides[0];
+            let dst = step.target + i;
+            let a = self.registers[src];
+            let kind = self.uniform[src];
+            self.registers[dst] = match kind {
+                UNIFORM => [change(a[0]); LANES],
+                ROWS => splat_rows(change(a[0]), change(a[ACROSS])),
+                _ => a.map(&change),
+            };
+            self.uniform[dst] = kind;
         }
     }
 
+    #[inline(always)]
     fn two(&mut self, step: &Step, change: impl Fn(u32, u32) -> u32) {
         for i in 0..step.count {
-            let [a, b]: [Lane; 2] = from_fn(|k| self.registers[step.from[k] + i * step.strides[k]]);
-            self.registers[step.target + i] = from_fn(|lane| change(a[lane], b[lane]));
+            let src_a = step.from[0] + i * step.strides[0];
+            let src_b = step.from[1] + i * step.strides[1];
+            let dst = step.target + i;
+            let a = self.registers[src_a];
+            let b = self.registers[src_b];
+            let kind = self.uniform[src_a].min(self.uniform[src_b]);
+            self.registers[dst] = match kind {
+                UNIFORM => [change(a[0], b[0]); LANES],
+                ROWS => splat_rows(change(a[0], b[0]), change(a[ACROSS], b[ACROSS])),
+                _ => from_fn(|lane| change(a[lane], b[lane])),
+            };
+            self.uniform[dst] = kind;
         }
     }
 
+    #[inline(always)]
     fn three(&mut self, step: &Step, change: impl Fn(u32, u32, u32) -> u32) {
         for i in 0..step.count {
-            let [a, b, c]: [Lane; 3] = from_fn(|k| self.registers[step.from[k] + i * step.strides[k]]);
-            self.registers[step.target + i] = from_fn(|lane| change(a[lane], b[lane], c[lane]));
+            let src_a = step.from[0] + i * step.strides[0];
+            let src_b = step.from[1] + i * step.strides[1];
+            let src_c = step.from[2] + i * step.strides[2];
+            let dst = step.target + i;
+            let a = self.registers[src_a];
+            let b = self.registers[src_b];
+            let c = self.registers[src_c];
+            let kind = self.uniform[src_a].min(self.uniform[src_b]).min(self.uniform[src_c]);
+            self.registers[dst] = match kind {
+                UNIFORM => [change(a[0], b[0], c[0]); LANES],
+                ROWS => splat_rows(change(a[0], b[0], c[0]), change(a[ACROSS], b[ACROSS], c[ACROSS])),
+                _ => from_fn(|lane| change(a[lane], b[lane], c[lane])),
+            };
+            self.uniform[dst] = kind;
         }
     }
 
+    #[inline(always)]
     fn float(&mut self, step: &Step, change: impl Fn(f32) -> f32) {
         self.one(step, |a| change(f(a)).to_bits());
     }
 
+    #[inline(always)]
     fn floats(&mut self, step: &Step, change: impl Fn(f32, f32) -> f32) {
         self.two(step, |a, b| change(f(a), f(b)).to_bits());
     }
@@ -424,32 +509,69 @@ impl Machine<'_> {
     fn step(&mut self, step: &Step, active: u16) {
         let Step { count, target, from: [a, b, c], .. } = *step;
         match step.op {
-            Op::Const => self.registers[target] = [a as u32; LANES],
-            Op::Copy => self.one(step, |a| a),
+            Op::Const => {
+                self.registers[target] = [a as u32; LANES];
+                self.uniform[target] = UNIFORM;
+            }
+            Op::Copy => {
+                for i in 0..count {
+                    let src = a + i * step.strides[0];
+                    self.registers[target + i] = self.registers[src];
+                    self.uniform[target + i] = self.uniform[src];
+                }
+            }
             Op::Put => {
                 for i in 0..count {
-                    self.put(target + i, self.registers[a + i * step.strides[0]], active);
+                    let src = a + i * step.strides[0];
+                    self.put(target + i, self.registers[src], self.uniform[src], active);
                 }
             }
             Op::Offset => {
                 let (last, width, unsigned) = (b as u32 - 1, c as u32, step.strides[0] == 1);
-                self.registers[target] = self.registers[a].map(|v| if unsigned { v.min(last) } else { (v as i32).clamp(0, last as i32) as u32 } * width);
+                let map = |v: u32| if unsigned { v.min(last) } else { (v as i32).clamp(0, last as i32) as u32 } * width;
+                let src = self.registers[a];
+                let kind = self.uniform[a];
+                self.registers[target] = match kind {
+                    UNIFORM => [map(src[0]); LANES],
+                    ROWS => splat_rows(map(src[0]), map(src[ACROSS])),
+                    _ => src.map(map),
+                };
+                self.uniform[target] = kind;
             }
             Op::Load => {
-                let places = self.registers[b].map(|v| (v as usize).min(c));
-                for i in 0..count {
-                    self.registers[target + i] = from_fn(|lane| self.registers[a + places[lane] + i][lane]);
+                if self.uniform[b] == UNIFORM {
+                    let place = (self.registers[b][0] as usize).min(c);
+                    for i in 0..count {
+                        let src = a + place + i;
+                        self.registers[target + i] = self.registers[src];
+                        self.uniform[target + i] = self.uniform[src];
+                    }
+                } else {
+                    let places = self.registers[b].map(|v| (v as usize).min(c));
+                    for i in 0..count {
+                        self.registers[target + i] = from_fn(|lane| self.registers[a + places[lane] + i][lane]);
+                    }
+                    self.uniform[target..target + count].fill(VARYING);
                 }
             }
             Op::Store => {
-                let places = self.registers[b].map(|v| (v as usize).min(c));
-                for i in 0..count {
-                    let value = self.registers[a + i];
-                    for lane in 0..LANES {
-                        if active >> lane & 1 == 1 {
-                            self.registers[target + places[lane] + i][lane] = value[lane];
+                if active == ALL && self.uniform[b] == UNIFORM {
+                    let place = (self.registers[b][0] as usize).min(c);
+                    for i in 0..count {
+                        self.registers[target + place + i] = self.registers[a + i];
+                        self.uniform[target + place + i] = self.uniform[a + i];
+                    }
+                } else {
+                    let places = self.registers[b].map(|v| (v as usize).min(c));
+                    for i in 0..count {
+                        let value = self.registers[a + i];
+                        for lane in 0..LANES {
+                            if active >> lane & 1 == 1 {
+                                self.registers[target + places[lane] + i][lane] = value[lane];
+                            }
                         }
                     }
+                    self.uniform[target..target + count + c].fill(VARYING);
                 }
             }
             Op::Sample => {
@@ -461,6 +583,7 @@ impl Machine<'_> {
                 for i in 0..4 {
                     self.registers[target + i] = from_fn(|lane| colors[lane][i].to_bits());
                 }
+                self.uniform[target..target + 4].fill(VARYING);
             }
             Op::Select => self.three(step, |a, b, test| if f(test) != 0. { a } else { b }),
             Op::Negate => self.float(step, |a| -a),
@@ -538,28 +661,91 @@ impl Machine<'_> {
                 (t * t * (3. - 2. * t)).to_bits()
             }),
             Op::Dot => {
-                let mut sum = [0_f32; LANES];
+                let mut kind = UNIFORM;
                 for i in 0..count {
-                    let (x, y) = (self.registers[a + i], self.registers[b + i]);
-                    for lane in 0..LANES {
-                        sum[lane] += f(x[lane]) * f(y[lane]);
+                    kind = kind.min(self.uniform[a + i]).min(self.uniform[b + i]);
+                }
+                match kind {
+                    UNIFORM => {
+                        let mut sum = 0_f32;
+                        for i in 0..count {
+                            sum += f(self.registers[a + i][0]) * f(self.registers[b + i][0]);
+                        }
+                        self.registers[target] = [sum.to_bits(); LANES];
+                    }
+                    ROWS => {
+                        let (mut s0, mut s1) = (0_f32, 0_f32);
+                        for i in 0..count {
+                            let (x, y) = (self.registers[a + i], self.registers[b + i]);
+                            s0 += f(x[0]) * f(y[0]);
+                            s1 += f(x[ACROSS]) * f(y[ACROSS]);
+                        }
+                        self.registers[target] = splat_rows(s0.to_bits(), s1.to_bits());
+                    }
+                    _ => {
+                        let mut sum = [0_f32; LANES];
+                        for i in 0..count {
+                            let (x, y) = (self.registers[a + i], self.registers[b + i]);
+                            for lane in 0..LANES {
+                                sum[lane] += f(x[lane]) * f(y[lane]);
+                            }
+                        }
+                        self.registers[target] = sum.map(f32::to_bits);
                     }
                 }
-                self.registers[target] = sum.map(f32::to_bits);
+                self.uniform[target] = kind;
             }
-            Op::Dfdx => self.across(step, |lane| (lane & !1, lane | 1)),
-            Op::Dfdy => self.across(step, |lane| (lane % ACROSS, lane % ACROSS + ACROSS)),
+            Op::Dfdx => {
+                for i in 0..count {
+                    let src = a + i * step.strides[0];
+                    let dst = target + i;
+                    let v = self.registers[src];
+                    match self.uniform[src] {
+                        UNIFORM => {
+                            let d = (f(v[0]) - f(v[0])).to_bits();
+                            self.registers[dst] = [d; LANES];
+                            self.uniform[dst] = UNIFORM;
+                        }
+                        ROWS => {
+                            let d0 = (f(v[0]) - f(v[0])).to_bits();
+                            let d1 = (f(v[ACROSS]) - f(v[ACROSS])).to_bits();
+                            self.registers[dst] = splat_rows(d0, d1);
+                            self.uniform[dst] = ROWS;
+                        }
+                        _ => {
+                            self.registers[dst] = from_fn(|lane| (f(v[lane | 1]) - f(v[lane & !1])).to_bits());
+                            self.uniform[dst] = VARYING;
+                        }
+                    }
+                }
+            }
+            Op::Dfdy => {
+                for i in 0..count {
+                    let src = a + i * step.strides[0];
+                    let dst = target + i;
+                    let v = self.registers[src];
+                    match self.uniform[src] {
+                        UNIFORM => {
+                            let d = (f(v[0]) - f(v[0])).to_bits();
+                            self.registers[dst] = [d; LANES];
+                            self.uniform[dst] = UNIFORM;
+                        }
+                        ROWS => {
+                            let d = (f(v[ACROSS]) - f(v[0])).to_bits();
+                            self.registers[dst] = [d; LANES];
+                            self.uniform[dst] = UNIFORM;
+                        }
+                        _ => {
+                            self.registers[dst] = from_fn(|lane| {
+                                let from = lane % ACROSS;
+                                (f(v[from + ACROSS]) - f(v[from])).to_bits()
+                            });
+                            self.uniform[dst] = VARYING;
+                        }
+                    }
+                }
+            }
             Op::Branch | Op::Loop | Op::Call | Op::Exit | Op::Skip | Op::Done | Op::End => {}
-        }
-    }
-
-    fn across(&mut self, step: &Step, pair: impl Fn(usize) -> (usize, usize)) {
-        for i in 0..step.count {
-            let a = self.registers[step.from[0] + i * step.strides[0]];
-            self.registers[step.target + i] = from_fn(|lane| {
-                let (from, to) = pair(lane);
-                (f(a[to]) - f(a[from])).to_bits()
-            });
         }
     }
 }
@@ -761,5 +947,48 @@ mod tests {
             }
         }
         assert!(drawn > 1000, "{drawn}");
+    }
+
+    #[test]
+    fn uniform_and_row_paths_match_varying_evaluation() {
+        let setup = [constant(FIRST + 8, 1.5), constant(FIRST + 9, 2.0), constant(FIRST + 10, f32::INFINITY)];
+        let body = vec![
+            step(Op::Sin, 1, 0, [FIRST + 11, FIRST + 8, 0, 0]),
+            step(Op::Add, 1, 0, [FIRST + 12, POSITION + 1, FIRST + 11, 0]),
+            step(Op::Cos, 1, 0, [FIRST + 13, FIRST + 12, 0, 0]),
+            step(Op::Dfdy, 1, 0, [FIRST + 14, FIRST + 12, 0, 0]),
+            step(Op::Dfdx, 1, 0, [FIRST + 15, FIRST + 10, 0, 0]),
+            step(Op::Dot, 2, 0, [FIRST, FIRST + 12, FIRST + 13, 0]),
+            step(Op::Add, 1, 0, [FIRST + 1, POSITION, FIRST + 14, 0]),
+            step(Op::Copy, 1, 0, [FIRST + 2, FIRST + 15, 0, 0]),
+            step(Op::Copy, 1, 0, [FIRST + 3, FIRST + 9, 0, 0]),
+        ];
+        let program = Program::new(&words(&setup, &[body])).unwrap();
+        let grid = grid(11, 5);
+        let pixels = program.draw(&frame(), &grid, None, |color| {
+            [
+                color[0].round() as u8,
+                color[1].round() as u8,
+                u8::from(color[2].is_nan()),
+                color[3].round() as u8,
+            ]
+        });
+        assert_eq!(pixels.len(), 11 * 5 * 4);
+        for y in 0..5 {
+            let y_val = y as f32 + 0.5;
+            let row_val = y_val + 1.5_f32.sin();
+            let row_cos = row_val.cos();
+            let next_val = (y - (y % 2) + 1) as f32 + 0.5 + 1.5_f32.sin();
+            let prev_val = (y - (y % 2)) as f32 + 0.5 + 1.5_f32.sin();
+            let dfdy = next_val - prev_val;
+            let dot = row_val * row_cos + row_cos * dfdy;
+            for x in 0..11 {
+                let at = (y * 11 + x) * 4;
+                assert_eq!(pixels[at], dot.round() as u8);
+                assert_eq!(pixels[at + 1], (x as f32 + 0.5 + dfdy).round() as u8);
+                assert_eq!(pixels[at + 2], 1);
+                assert_eq!(pixels[at + 3], 2);
+            }
+        }
     }
 }
