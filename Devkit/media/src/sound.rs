@@ -117,38 +117,130 @@ impl<'a> Wave<'a> {
             .then_some(Self { float, channels, rate, width, data })
     }
 
-    fn sample(&self, frame: usize, channel: usize) -> f32 {
-        let at = (frame * self.channels + channel) * self.width;
-        match self.data[at..at + self.width] {
-            [a] => (f32::from(a) - 128.) / 128.,
-            [a, b] => f32::from(i16::from_le_bytes([a, b])) / 32_768.,
-            [a, b, c] => i32::from_le_bytes([0, a, b, c]) as f32 / 2_147_483_648.,
-            [a, b, c, d] if self.float => finite(f32::from_le_bytes([a, b, c, d])),
-            [a, b, c, d] => i32::from_le_bytes([a, b, c, d]) as f32 / 2_147_483_648.,
-            _ => 0.,
-        }
-    }
-
     fn samples(&self) -> Option<Vec<f32>> {
         let frames = self.data.len() / (self.width * self.channels);
         let count = (frames as u64 * u64::from(SOUND_RATE)).div_ceil(u64::from(self.rate)) as usize;
         if frames == 0 || count > MAX_FRAMES {
             return None;
         }
-        let step = f64::from(self.rate) / f64::from(SOUND_RATE);
-        let mut samples = Vec::with_capacity(count * 2);
-        for index in 0..count {
-            let place = index as f64 * step;
-            let from = (place as usize).min(frames - 1);
-            let (to, part) = ((from + 1).min(frames - 1), place.fract() as f32);
-            for side in 0..2 {
-                let channel = side.min(self.channels - 1);
-                let start = self.sample(from, channel);
-                samples.push(start + (self.sample(to, channel) - start) * part);
-            }
-        }
+        let samples = match (self.width, self.float, self.channels) {
+            (1, false, 1) => resample_mono(self.data, frames, count, self.rate, |d, f| (f32::from(d[f]) - 128.) / 128.),
+            (1, false, 2) => resample_stereo(self.data, frames, count, self.rate, |d, f| [
+                (f32::from(d[f * 2]) - 128.) / 128.,
+                (f32::from(d[f * 2 + 1]) - 128.) / 128.,
+            ]),
+            (2, false, 1) => resample_mono(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 2;
+                f32::from(i16::from_le_bytes([d[at], d[at + 1]])) / 32_768.
+            }),
+            (2, false, 2) => resample_stereo(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 4;
+                [
+                    f32::from(i16::from_le_bytes([d[at], d[at + 1]])) / 32_768.,
+                    f32::from(i16::from_le_bytes([d[at + 2], d[at + 3]])) / 32_768.,
+                ]
+            }),
+            (3, false, 1) => resample_mono(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 3;
+                i32::from_le_bytes([0, d[at], d[at + 1], d[at + 2]]) as f32 / 2_147_483_648.
+            }),
+            (3, false, 2) => resample_stereo(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 6;
+                [
+                    i32::from_le_bytes([0, d[at], d[at + 1], d[at + 2]]) as f32 / 2_147_483_648.,
+                    i32::from_le_bytes([0, d[at + 3], d[at + 4], d[at + 5]]) as f32 / 2_147_483_648.,
+                ]
+            }),
+            (4, true, 1) => resample_mono(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 4;
+                finite(f32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]))
+            }),
+            (4, true, 2) => resample_stereo(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 8;
+                [
+                    finite(f32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])),
+                    finite(f32::from_le_bytes([d[at + 4], d[at + 5], d[at + 6], d[at + 7]])),
+                ]
+            }),
+            (4, false, 1) => resample_mono(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 4;
+                i32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]) as f32 / 2_147_483_648.
+            }),
+            (4, false, 2) => resample_stereo(self.data, frames, count, self.rate, |d, f| {
+                let at = f * 8;
+                [
+                    i32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]) as f32 / 2_147_483_648.,
+                    i32::from_le_bytes([d[at + 4], d[at + 5], d[at + 6], d[at + 7]]) as f32 / 2_147_483_648.,
+                ]
+            }),
+            _ => return None,
+        };
         Some(samples)
     }
+}
+
+#[inline(always)]
+fn resample_mono(data: &[u8], frames: usize, count: usize, rate: u32, decode: impl Fn(&[u8], usize) -> f32) -> Vec<f32> {
+    let mut samples = Vec::with_capacity(count * 2);
+    if rate == SOUND_RATE {
+        for frame in 0..count {
+            let value = decode(data, frame.min(frames - 1));
+            samples.push(value);
+            samples.push(value);
+        }
+        return samples;
+    }
+    let step = f64::from(rate) / f64::from(SOUND_RATE);
+    let last = frames - 1;
+    let mut cached_from = 0usize;
+    let mut start = decode(data, 0);
+    let mut end = if last > 0 { decode(data, 1) } else { start };
+    for index in 0..count {
+        let place = index as f64 * step;
+        let from = (place as usize).min(last);
+        if from != cached_from {
+            let to = (from + 1).min(last);
+            start = if from == cached_from + 1 { end } else { decode(data, from) };
+            end = if to == from { start } else { decode(data, to) };
+            cached_from = from;
+        }
+        let value = start + (end - start) * place.fract() as f32;
+        samples.push(value);
+        samples.push(value);
+    }
+    samples
+}
+
+#[inline(always)]
+fn resample_stereo(data: &[u8], frames: usize, count: usize, rate: u32, decode: impl Fn(&[u8], usize) -> [f32; 2]) -> Vec<f32> {
+    let mut samples = Vec::with_capacity(count * 2);
+    if rate == SOUND_RATE {
+        for frame in 0..count {
+            let pair = decode(data, frame.min(frames - 1));
+            samples.push(pair[0]);
+            samples.push(pair[1]);
+        }
+        return samples;
+    }
+    let step = f64::from(rate) / f64::from(SOUND_RATE);
+    let last = frames - 1;
+    let mut cached_from = 0usize;
+    let mut start = decode(data, 0);
+    let mut end = if last > 0 { decode(data, 1) } else { start };
+    for index in 0..count {
+        let place = index as f64 * step;
+        let from = (place as usize).min(last);
+        if from != cached_from {
+            let to = (from + 1).min(last);
+            start = if from == cached_from + 1 { end } else { decode(data, from) };
+            end = if to == from { start } else { decode(data, to) };
+            cached_from = from;
+        }
+        let part = place.fract() as f32;
+        samples.push(start[0] + (end[0] - start[0]) * part);
+        samples.push(start[1] + (end[1] - start[1]) * part);
+    }
+    samples
 }
 
 #[cfg(test)]
@@ -231,6 +323,53 @@ mod tests {
     fn unknown_and_empty_data_is_no_sound() {
         for data in [&b""[..], b"not a sound", b"\x89PNG\r\n\x1a\n", b"OggS", b"RIFF\0\0\0\0WAVE"] {
             assert!(decode_sound(data).is_none());
+        }
+    }
+
+    #[test]
+    fn samples_match_reference_bit_exact() {
+        fn ref_sample(data: &[u8], width: usize, float: bool, channels: usize, frame: usize, channel: usize) -> f32 {
+            let at = (frame * channels + channel) * width;
+            match data[at..at + width] {
+                [a] => (f32::from(a) - 128.) / 128.,
+                [a, b] => f32::from(i16::from_le_bytes([a, b])) / 32_768.,
+                [a, b, c] => i32::from_le_bytes([0, a, b, c]) as f32 / 2_147_483_648.,
+                [a, b, c, d] if float => finite(f32::from_le_bytes([a, b, c, d])),
+                [a, b, c, d] => i32::from_le_bytes([a, b, c, d]) as f32 / 2_147_483_648.,
+                _ => 0.,
+            }
+        }
+        let mut state = 0x1234_5678u32;
+        let bytes: Vec<u8> = (0..512).map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        }).collect();
+        for &(kind, bits, float) in &[(1u16, 8u16, false), (1, 16, false), (1, 24, false), (1, 32, false), (3, 32, true)] {
+            let width = usize::from(bits / 8);
+            for channels in [1u16, 2u16] {
+                let len = 37 * width * usize::from(channels);
+                let data = &bytes[..len];
+                for rate in [24_000u32, 44_100, 48_000, 96_000] {
+                    let got = read(kind, channels, rate, bits, data).unwrap();
+                    let frames = data.len() / (width * usize::from(channels));
+                    let count = (frames as u64 * u64::from(SOUND_RATE)).div_ceil(u64::from(rate)) as usize;
+                    let step = f64::from(rate) / f64::from(SOUND_RATE);
+                    let mut want = Vec::with_capacity(count * 2);
+                    for index in 0..count {
+                        let place = index as f64 * step;
+                        let from = (place as usize).min(frames - 1);
+                        let (to, part) = ((from + 1).min(frames - 1), place.fract() as f32);
+                        for side in 0..2 {
+                            let ch = side.min(usize::from(channels) - 1);
+                            let s = ref_sample(data, width, float, usize::from(channels), from, ch);
+                            want.push(s + (ref_sample(data, width, float, usize::from(channels), to, ch) - s) * part);
+                        }
+                    }
+                    let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                    let want_bits: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(got_bits, want_bits, "kind={kind} bits={bits} ch={channels} rate={rate}");
+                }
+            }
         }
     }
 }

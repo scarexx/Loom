@@ -76,19 +76,36 @@ enum Source {
 }
 
 fn premultiply(pixels: &mut [u8]) {
-    let opaque = |pixels: &[[u8; 4]]| {
-        let all = |all, &pixel| all & u32::from_ne_bytes(pixel);
-        pixels.iter().fold(u32::MAX, all).to_ne_bytes()[3] == 255
-    };
-    for block in pixels.as_chunks_mut::<4>().0.chunks_mut(32) {
-        if opaque(block) {
+    let chunks = pixels.as_chunks_mut::<4>().0;
+    let (blocks, tail) = chunks.as_chunks_mut::<16>();
+    for block in blocks {
+        let mut all_opaque = 0xff00_0000u32;
+        let mut any_alpha = 0u32;
+        for pixel in block.iter() {
+            let word = u32::from_le_bytes(*pixel);
+            all_opaque &= word;
+            any_alpha |= word;
+        }
+        if all_opaque == 0xff00_0000 {
             continue;
         }
-        for pixel in block {
-            let alpha = u16::from(pixel[3]);
+        if (any_alpha & 0xff00_0000) == 0 {
+            block.fill([0; 4]);
+            continue;
+        }
+        for pixel in block.iter_mut() {
+            let alpha = u32::from(pixel[3]);
             for c in &mut pixel[..3] {
-                *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+                let p = u32::from(*c) * alpha + 127;
+                *c = ((p + 1 + (p >> 8)) >> 8) as u8;
             }
+        }
+    }
+    for pixel in tail {
+        let alpha = u32::from(pixel[3]);
+        for c in &mut pixel[..3] {
+            let p = u32::from(*c) * alpha + 127;
+            *c = ((p + 1 + (p >> 8)) >> 8) as u8;
         }
     }
 }
@@ -428,3 +445,31 @@ fn frame_at(id: u64, seconds: f64, rgba: Option<slice::Mut<'_, u8>>) -> bool {
 
 #[cfg(test)]
 mod malformed;
+
+#[cfg(test)]
+mod premultiply_tests {
+    use super::premultiply;
+
+    #[test]
+    fn premultiply_matches_exact_reference_for_all_pairs() {
+        let mut pixels = Vec::with_capacity(65_536 * 4 + 12);
+        let mut expected = Vec::with_capacity(65_536 * 4 + 12);
+        for alpha in 0u16..=255 {
+            for channel in 0u16..=255 {
+                let (c, a) = (channel as u8, alpha as u8);
+                let (r, g, b) = (c, c.wrapping_mul(3).wrapping_add(17), c ^ 0xa5);
+                pixels.extend_from_slice(&[r, g, b, a]);
+                expected.extend_from_slice(&[
+                    ((u16::from(r) * alpha + 127) / 255) as u8,
+                    ((u16::from(g) * alpha + 127) / 255) as u8,
+                    ((u16::from(b) * alpha + 127) / 255) as u8,
+                    a,
+                ]);
+            }
+        }
+        pixels.extend_from_slice(&[173, 91, 240, 128, 255, 255, 255, 0, 42, 84, 126, 255]);
+        expected.extend_from_slice(&[87, 46, 120, 128, 0, 0, 0, 0, 42, 84, 126, 255]);
+        premultiply(&mut pixels);
+        assert_eq!(pixels, expected);
+    }
+}

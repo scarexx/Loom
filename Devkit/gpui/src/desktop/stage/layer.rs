@@ -56,11 +56,16 @@ fn is_bordered(shape: &Shape) -> bool {
 }
 
 fn covered(items: &[Item]) -> Option<(Bounds<Pixels>, bool)> {
-    let (mut overlaps, mut whole, mut inks) = (false, None::<Bounds<Pixels>>, Vec::new());
+    let (mut overlaps, mut whole) = (false, None::<Bounds<Pixels>>);
+    let mut inks = [Bounds::default(); MAX_COMPARED];
+    let mut ink_count = 0usize;
     let mut meets = |ink: Bounds<Pixels>| {
-        let met = inks.len() == MAX_COMPARED || inks.iter().any(|other: &Bounds<Pixels>| other.intersects(&ink));
-        inks.push(ink);
-        met
+        if ink_count == MAX_COMPARED || inks[..ink_count].iter().any(|other| other.intersects(&ink)) {
+            return true;
+        }
+        inks[ink_count] = ink;
+        ink_count += 1;
+        false
     };
     for item in items {
         if let Shape::Group(_, bounds) = &item.shape {
