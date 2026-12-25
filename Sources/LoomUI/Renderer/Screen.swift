@@ -2646,7 +2646,10 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
     }
 
     public func apply(_ step: ScrollStep, to e: Element, fromAction: Bool = false) {
-        if !fromAction { scrollActions.cancel(e) }
+        if !fromAction {
+            scrollActions.cancel(e)
+            painter.pulses.cancelReveal(of: e, keepMotion: false, at: clock.now)
+        }
         slides[ObjectIdentifier(e)] = nil
         _ = e.takeRevealAnimation()
         if step.axis == .vertical {

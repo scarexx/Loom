@@ -107,6 +107,10 @@ public protocol LoomViewSurface: AnyObject {
     func setPointerRoll(_ roll: Double, reference: String)
     func hit(_ point: CGPoint, _ match: (Element) -> Bool) -> (element: Element, local: CGPoint)?
     func pulse(_ element: Element, since: TimeInterval)
+    func revealOffset(of scroll: Element) -> CGFloat
+    func revealScroll(_ scroll: Element, from startOffset: CGFloat, to targetOffset: CGFloat, near: Bool)
+    func flashReveal(_ row: Element, in scroll: Element?, color: LoomColor, delay: Double)
+    func cancelReveal(of scroll: Element, keepMotion: Bool)
 }
 
 public struct LoomSwipeWheelRules {
@@ -300,6 +304,10 @@ public extension LoomViewSurface {
     func isLifted(_ element: Element) -> Bool { false }
     func hit(_ point: CGPoint, _ match: (Element) -> Bool) -> (element: Element, local: CGPoint)? { nil }
     func pulse(_ element: Element, since: TimeInterval) {}
+    func revealOffset(of scroll: Element) -> CGFloat { 0 }
+    func revealScroll(_ scroll: Element, from startOffset: CGFloat, to targetOffset: CGFloat, near: Bool) {}
+    func flashReveal(_ row: Element, in scroll: Element?, color: LoomColor, delay: Double) {}
+    func cancelReveal(of scroll: Element, keepMotion: Bool) {}
 }
 
 public struct LoomViewSurfaceRequest {

@@ -172,5 +172,120 @@ final class PortableMinimalRevealTests: XCTestCase {
             XCTAssertEqual(ended, 1, name)
         }
     }
+
+    private final class SpyMeasurer: TextMeasurer {
+        func measureText(_ element: Element, maxWidth: CGFloat) -> CGSize { .zero }
+        func imageSize(_ element: Element) -> CGSize { .zero }
+    }
+
+    private final class RevealSpySurface: LoomViewSurface {
+        struct ScrollEvent: Equatable {
+            let from: CGFloat
+            let to: CGFloat
+            let near: Bool
+        }
+
+        struct FlashEvent: Equatable {
+            let rowId: String
+            let hasScroll: Bool
+            let delay: Double
+        }
+
+        let session: LoomLayoutSession
+        var inputCaptureHint: String?
+        var liveOffset: CGFloat = 0
+        var scrolls: [ScrollEvent] = []
+        var flashes: [FlashEvent] = []
+        var cancels: [Bool] = []
+
+        init(_ request: LoomViewSurfaceRequest) {
+            session = LoomLayoutSession(document: request.document, state: request.state, measurer: SpyMeasurer(), environment: request.environment,
+                                        libraries: request.context.libraries, trust: request.trust)
+        }
+
+        func wear(_ theme: LoomTheme) {}
+        func revealOffset(of scroll: Element) -> CGFloat { liveOffset }
+        func revealScroll(_ scroll: Element, from startOffset: CGFloat, to targetOffset: CGFloat, near: Bool) {
+            scrolls.append(ScrollEvent(from: startOffset, to: targetOffset, near: near))
+        }
+        func flashReveal(_ row: Element, in scroll: Element?, color: LoomColor, delay: Double) {
+            flashes.append(FlashEvent(rowId: row.style.id, hasScroll: scroll != nil, delay: delay))
+        }
+        func cancelReveal(of scroll: Element, keepMotion: Bool) {
+            cancels.append(keepMotion)
+        }
+    }
+
+    func testRevealAndMinimalRevealAnimateGlideFlashAndHonorFlags() throws {
+        defer { LoomView.makeSurface = nil }
+        LoomView.makeSurface = { RevealSpySurface($0) }
+        let (view, scroll) = try list(80)
+        let spy = try XCTUnwrap(view.surface as? RevealSpySurface)
+
+        XCTAssertTrue(view.reveal(id: "r6", animated: true, flash: true))
+        XCTAssertEqual(spy.scrolls.last, .init(from: 0, to: 122, near: true))
+        XCTAssertEqual(spy.flashes.last, .init(rowId: "r6", hasScroll: true, delay: 0))
+
+        spy.scrolls.removeAll()
+        spy.flashes.removeAll()
+        XCTAssertTrue(view.reveal(id: "r6", animated: true, flash: true))
+        XCTAssertTrue(spy.scrolls.isEmpty)
+        XCTAssertEqual(spy.flashes, [.init(rowId: "r6", hasScroll: true, delay: 0)])
+
+        spy.scrolls.removeAll()
+        spy.flashes.removeAll()
+        XCTAssertTrue(view.reveal(id: "r40", animated: true, flash: true))
+        let farTarget = scroll.scrollOffset.y
+        XCTAssertEqual(spy.scrolls, [.init(from: farTarget - 300, to: farTarget, near: false)])
+        XCTAssertEqual(spy.flashes, [.init(rowId: "r40", hasScroll: true, delay: LoomRevealMotion.duration)])
+
+        spy.scrolls.removeAll()
+        spy.flashes.removeAll()
+        XCTAssertTrue(view.reveal(id: "r5", animated: false, flash: true))
+        XCTAssertTrue(spy.scrolls.isEmpty)
+        XCTAssertEqual(spy.flashes, [.init(rowId: "r5", hasScroll: true, delay: 0)])
+
+        spy.scrolls.removeAll()
+        spy.flashes.removeAll()
+        XCTAssertTrue(view.reveal(id: "r12", animated: true, flash: false))
+        XCTAssertEqual(spy.scrolls.count, 1)
+        XCTAssertTrue(spy.flashes.isEmpty)
+
+        spy.scrolls.removeAll()
+        spy.liveOffset = -40
+        XCTAssertEqual(view.visualScrollOffset(of: scroll).y, scroll.scrollOffset.y - 40)
+        XCTAssertEqual(view.animatedScrollOffset(of: scroll), scroll.scrollOffset.y - 40)
+        let expectedStart = scroll.scrollOffset.y - 40
+        XCTAssertTrue(view.reveal(id: "r10", animated: true, flash: false))
+        XCTAssertEqual(spy.scrolls.last?.from, expectedStart)
+        XCTAssertEqual(spy.scrolls.last?.near, true)
+
+        spy.cancels.removeAll()
+        view.scrollByUser(scroll, by: 20)
+        XCTAssertTrue(spy.cancels.contains(false))
+
+        spy.scrolls.removeAll()
+        spy.flashes.removeAll()
+        spy.liveOffset = 0
+        view.scroll(scroll, toOffset: 30, animated: false)
+        view.updateNow()
+        reveal("r8", "top", nil, in: view)
+        XCTAssertEqual(spy.scrolls.count, 1)
+        XCTAssertEqual(spy.scrolls[0].to, 342)
+        XCTAssertTrue(spy.flashes.isEmpty)
+
+        let plain = LoomView(
+            document: try LoomCompiler.compile("VStack { Rect().frame(width: 80, height: 24).id(\"solo\") }"),
+            context: LoomUIContext(theme: .light, localize: { $0 }),
+            frame: CGRect(x: 0, y: 0, width: 100, height: 60),
+            trust: .app
+        )
+        let plainSpy = try XCTUnwrap(plain.surface as? RevealSpySurface)
+        XCTAssertTrue(plain.reveal(id: "solo", animated: true, flash: true))
+        XCTAssertEqual(plainSpy.flashes, [.init(rowId: "solo", hasScroll: false, delay: 0)])
+        plainSpy.flashes.removeAll()
+        XCTAssertTrue(plain.reveal(id: "solo", animated: true, flash: false))
+        XCTAssertTrue(plainSpy.flashes.isEmpty)
+    }
 }
 #endif

@@ -87,7 +87,8 @@ public extension LoomView {
 
     func overscroll(of element: Element) -> CGFloat { element.overscrollY }
     func animatedScrollOffset(of element: Element) -> CGFloat? {
-        scrolling.index(of: element) != nil || isGliding(element) ? element.scrollOffset.y : nil
+        let reveal = surface.revealOffset(of: element)
+        return scrolling.index(of: element) != nil || isGliding(element) || reveal != 0 ? element.scrollOffset.y + reveal : nil
     }
 
     var displayRate: Int? { nil }
@@ -103,6 +104,7 @@ public extension LoomView {
         }
         releaseHeldPositionForNavigation(element)
         surface.stopGlide(of: element)
+        surface.cancelReveal(of: element, keepMotion: false)
         let from = element.scrollOffset.y, active = scrolling.index(of: element)
         if animated, let index = active, scrolling.moves[index].shown == from, scrolling.moves[index].to == target {
             if let completion { scrolling.moves[index].completions.append(completion) }
@@ -160,7 +162,9 @@ public extension LoomView {
         return (move.shown, LoomScrollNavigationPlan.flightRemaining(end: move.start + move.duration, now: LoomHostMotion.now()))
     }
 
-    func visualScrollOffset(of element: Element) -> CGPoint { element.scrollOffset }
+    func visualScrollOffset(of element: Element) -> CGPoint {
+        CGPoint(x: element.scrollOffset.x, y: element.scrollOffset.y + surface.revealOffset(of: element))
+    }
     func restingScrollOffset(of element: Element) -> CGFloat {
         guard let index = scrolling.index(of: element), scrolling.moves[index].shown == element.scrollOffset.y else { return element.scrollOffset.y }
         return scrolling.moves[index].to
@@ -171,6 +175,7 @@ public extension LoomView {
     func scrollByUser(_ element: Element, by dy: CGFloat) {
         cancelPendingMinimalReveal()
         surface.stopGlide(of: element)
+        surface.cancelReveal(of: element, keepMotion: false)
         let stopped = scrolling.index(of: element).map { scrolling.moves.remove(at: $0) }
         releaseHeldPositionForNavigation(element)
         show(element, at: LoomScrollNavigationPlan.clampedTarget(element.scrollOffset.y + dy, maxOffset: element.maxScrollOffset))

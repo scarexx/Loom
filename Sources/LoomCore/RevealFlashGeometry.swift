@@ -1,14 +1,14 @@
 import Foundation
-import LoomCore
+import LoomGeometry
 
-enum LoomRevealFlashGeometry {
-    static func scrollAncestor(_ e: Element) -> Element? {
+public enum LoomRevealFlashGeometry {
+    public static func scrollAncestor(_ e: Element) -> Element? {
         var p = e.layoutParent
         while let x = p, x.kind != .scroll { p = x.layoutParent }
         return p
     }
 
-    static func revealRowFrame(_ row: Element, absoluteFrame: (Element) -> CGRect) -> CGRect {
+    public static func revealRowFrame(_ row: Element, absoluteFrame: (Element) -> CGRect) -> CGRect {
         var frame = absoluteFrame(row)
         guard let parent = row.layoutParent, let i = parent.layoutChildren.firstIndex(where: { $0 === row }), i + 1 < parent.layoutChildren.count else { return frame }
         let next = parent.layoutChildren[i + 1]
@@ -18,7 +18,7 @@ enum LoomRevealFlashGeometry {
         return frame
     }
 
-    static func revealCard(_ row: Element, below scroll: Element?) -> Element? {
+    public static func revealCard(_ row: Element, below scroll: Element?) -> Element? {
         var p = row.layoutParent
         while let x = p, x !== scroll {
             if x.style.clip && x.style.cornerRadius > 0 { return x }
@@ -27,9 +27,9 @@ enum LoomRevealFlashGeometry {
         return nil
     }
 
-    static func placement<Host>(row: Element, scroll: Element?, boundsWidth: CGFloat, content: Host,
-                                absoluteFrame: (Element) -> CGRect, cardHost: (Element) -> Host?,
-                                scrollHost: (Element) -> Host?) -> (Host, CGRect) {
+    public static func placement<Host>(row: Element, scroll: Element?, boundsWidth: CGFloat, content: Host,
+                                       absoluteFrame: (Element) -> CGRect, cardHost: (Element) -> Host?,
+                                       scrollHost: (Element) -> Host?) -> (Host, CGRect) {
         var frame = revealRowFrame(row, absoluteFrame: absoluteFrame)
         frame.origin.x = 0
         if let card = revealCard(row, below: scroll), let host = cardHost(card) {

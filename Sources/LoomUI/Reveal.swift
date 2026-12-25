@@ -96,7 +96,7 @@ extension LoomView {
             self.applyScroll(scroll)
         }
         if flash {
-            let pending = flashRow(row, in: scroll, delay: near ? 0 : LoomRevealMotion.duration)
+            let pending = flashRow(row, in: scroll, delay: LoomRevealMotion.flashDelay(near: near))
             if !near { layer.pendingRevealFlash = pending }
         }
     }

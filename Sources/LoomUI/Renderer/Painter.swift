@@ -346,7 +346,7 @@ public final class Painter {
             isCalm = false
             again(1.0 / 60)
         }
-        skipsContainers = reusesChildren && !holdsContent && !pinsHeaders && transitions.isEmpty && rowMoves.isEmpty && reorder == nil && tabs?.isEmpty != false && bodies == nil && confetti == nil && externalGlassPresses.isEmpty
+        skipsContainers = reusesChildren && !holdsContent && !pinsHeaders && transitions.isEmpty && rowMoves.isEmpty && reorder == nil && tabs?.isEmpty != false && bodies == nil && confetti == nil && externalGlassPresses.isEmpty && pulses.isEmpty
         startRows()
         turnedSparks = TurnedSparks()
         mediaPlayers.inActiveWindow = glass.keyWindow()
@@ -1379,7 +1379,10 @@ public final class Painter {
                 _ = e.takeRevealAnimation()
             }
             if look.clips, !scrolls, !holdsRaised, !holdsContent, c.isBetween, !usesBlend || !blendPaths[Int(e.node)] {
-                inside(c, visible, bounds, clip: radii) { drawChildren(e, look, $0, bounds, radii, $1.shared($0.t.area(bounds))) }
+                inside(c, visible, bounds, clip: radii) {
+                    drawChildren(e, look, $0, bounds, radii, $1.shared($0.t.area(bounds)))
+                    paintFlashes(for: e, on: $0, bounds: bounds)
+                }
                 if let border = plainBorder { c.fill(bounds, radii, nil, border: border.width, borderInk: border.ink) } else { finishSurface?() }
                 return
             }
@@ -1394,10 +1397,12 @@ public final class Painter {
                     let outer = animations.scrolled
                     if scrolls {
                         if animations.enter(e) { again(1.0 / 60) }
-                        let slide = animations.scrolled.slide
+                        var slide = animations.scrolled.slide
+                        slide.y += revealSlide(of: e)
                         (inner.t, inner.viewport) = (clipped.scrolled(e.scrollOffset, slid: slide), c.place)
                     }
                     drawChildren(e, look, inner, bounds, radii, source ? area : visible.shared(area))
+                    paintFlashes(for: e, on: inner, bounds: bounds)
                     animations.scrolled = outer
                 }
                 if e.kind == .scroll, look.bendsBottom, !e.isPager, blurDepth == 0,
@@ -1443,6 +1448,7 @@ public final class Painter {
             }
             drawChildren(e, look, c.descended, bounds, radii, visible)
         }
+        paintFlashes(for: e, on: c.descended, bounds: bounds)
         if let border = plainBorder { c.fill(bounds, radii, nil, border: border.width, borderInk: border.ink) } else { finishSurface?() }
     }
 

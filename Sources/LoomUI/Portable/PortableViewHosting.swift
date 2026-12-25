@@ -68,12 +68,30 @@ public extension LoomView {
         updateNow()
         return keepingRows { row in
             guard let shown = row(id), !shown.style.hidden else { return false }
-            guard let scroll = LoomRevealFlashGeometry.scrollAncestor(shown) else { return true }
+            guard let scroll = LoomRevealFlashGeometry.scrollAncestor(shown) else {
+                if flash { flashRow(shown, in: nil, delay: 0) }
+                return true
+            }
+            let animates = animated && !LoomView.input.reducesMotion
+            let startOffset = scroll.scrollOffset.y + surface.revealOffset(of: scroll)
+            surface.cancelReveal(of: scroll, keepMotion: true)
+            var moved = false
             settle(scroll) {
                 let frame = LoomRevealFlashGeometry.revealRowFrame(shown, absoluteFrame: LoomFocusTraversal.absoluteFrame), viewport = LoomFocusTraversal.absoluteFrame(scroll)
                 let step = LoomRevealRow.step(to: frame, in: scroll, viewport: viewport, scale: window?.backingScaleFactor ?? LoomRevealRuntimePlan.defaultRasterScale, shownOffset: nil)
                 guard case let .jumps(target) = step else { return nil }
+                moved = true
                 return target
+            }
+            guard let targetRow = row(id), !targetRow.style.hidden else { return false }
+            let settledTarget = scroll.scrollOffset.y
+            if animates, moved || settledTarget != startOffset,
+               let start = LoomMinimalRevealMath.animationStart(presentedOffset: startOffset, target: settledTarget, viewportHeight: scroll.frame.height, maxScrollOffset: scroll.maxScrollOffset) {
+                surface.revealScroll(scroll, from: start.offset, to: settledTarget, near: start.near)
+                if flash { flashRow(targetRow, in: scroll, delay: LoomRevealMotion.flashDelay(near: start.near)) }
+            } else {
+                surface.cancelReveal(of: scroll, keepMotion: false)
+                if flash { flashRow(targetRow, in: scroll, delay: 0) }
             }
             return true
         }
@@ -117,9 +135,30 @@ extension LoomView: LoomPendingRevealHost {
     func revealMinimally(id: String, edge: LoomRevealEdge, previous: String?) {
         keepingRows { row in
             guard let shown = row(id), let scroll = LoomMinimalRevealAlignment.scroll(hiding: shown) else { return }
-            let alignment = LoomMinimalRevealAlignment(row: shown, scroll: scroll, edge: edge, previous: previous.flatMap(row), presentedOffset: nil)
-            settle(scroll) { alignment.nextOffset }
+            let animates = !LoomView.input.reducesMotion
+            let startOffset = scroll.scrollOffset.y + surface.revealOffset(of: scroll)
+            surface.cancelReveal(of: scroll, keepMotion: true)
+            let alignment = LoomMinimalRevealAlignment(row: shown, scroll: scroll, edge: edge, previous: previous.flatMap(row), presentedOffset: animates ? startOffset : nil)
+            var canAnimate = false
+            settle(scroll) {
+                let target = alignment.target
+                canAnimate = target.canAnimate
+                guard target.offset != scroll.scrollOffset.y else { return nil }
+                return target.offset
+            }
+            let settledTarget = scroll.scrollOffset.y
+            if animates, canAnimate, settledTarget != startOffset, let start = alignment.animationStart() {
+                surface.revealScroll(scroll, from: start.offset, to: settledTarget, near: start.near)
+            } else {
+                surface.cancelReveal(of: scroll, keepMotion: false)
+            }
         }
+    }
+
+    private func flashRow(_ row: Element, in scroll: Element?, delay: Double) {
+        let fallback = theme.color(nil, default: "accent")
+        let color = theme.colorOrNil(.token("focus")) ?? fallback.copy(alpha: LoomRevealRuntimePlan.fallbackFocusAlpha) ?? fallback
+        surface.flashReveal(row, in: scroll, color: color, delay: delay)
     }
 
     private func keepingRows<Result>(_ body: ((String) -> Element?) -> Result) -> Result {

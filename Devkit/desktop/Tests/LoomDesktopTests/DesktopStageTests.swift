@@ -6031,6 +6031,63 @@ final class DesktopStageTests: XCTestCase {
         XCTAssertTrue(stage.embeddedScreens.isEmpty)
     }
 
+    func testRevealFlashesRowAndGlidesScrollAndCancelsOnUserScroll() throws {
+        let source = """
+        state rows = range(40)
+        ScrollView {
+            VStack(spacing: 0) {
+                for r in rows key r {
+                    Rect().fill("#ffffff").frame(height: 40).fillWidth().id("r\\(r)")
+                }
+            }
+        }.frame(width: 80, height: 120)
+        """
+        let view = LoomView(document: try LoomCompiler.compile(source), context: context(.standard), frame: CGRect(x: 0, y: 0, width: 80, height: 120), trust: .app)
+        try show(view)
+        let screen = try XCTUnwrap(view.surface as? Screen), painter = screen.painter
+        let scroll = try XCTUnwrap(view.firstScroll())
+
+        XCTAssertTrue(view.reveal(id: "r1", animated: true, flash: true))
+        let row1 = try XCTUnwrap(view.element(id: "r1"))
+        let nearFlash = try XCTUnwrap(painter.pulses.flash(for: row1))
+        XCTAssertEqual(nearFlash.delay, 0)
+        func centerRGB(at offset: Double) throws -> [UInt8] {
+            painter.time = nearFlash.start + offset
+            let shot = try XCTUnwrap(view.snapshotImage(scale: 1))
+            let i = Int(view.rect(of: row1).midY) * 80 * 4 + 40 * 4
+            return [shot.pixels[i], shot.pixels[i + 1], shot.pixels[i + 2]]
+        }
+        let before = try centerRGB(at: 0)
+        let peak = try centerRGB(at: 0.5)
+        let after = try centerRGB(at: 1.0)
+        XCTAssertEqual(before, [255, 255, 255])
+        XCTAssertNotEqual(peak, before)
+        XCTAssertEqual(after, [255, 255, 255])
+        draw(after: 1.2)
+        XCTAssertTrue(painter.pulses.isEmpty)
+        XCTAssertNil(painter.wake)
+
+        XCTAssertTrue(view.reveal(id: "r4", animated: true, flash: true))
+        let row4 = try XCTUnwrap(view.element(id: "r4"))
+        let nearScroll = try XCTUnwrap(painter.pulses.revealScroll(for: scroll))
+        XCTAssertTrue(nearScroll.near)
+        XCTAssertEqual(try XCTUnwrap(painter.pulses.flash(for: row4)).delay, 0)
+
+        XCTAssertTrue(view.reveal(id: "r30", animated: true, flash: true))
+        let row30 = try XCTUnwrap(view.element(id: "r30"))
+        let farScroll = try XCTUnwrap(painter.pulses.revealScroll(for: scroll))
+        let farFlash = try XCTUnwrap(painter.pulses.flash(for: row30))
+        XCTAssertFalse(farScroll.near)
+        XCTAssertEqual(farFlash.delay, LoomRevealMotion.duration)
+        XCTAssertNotEqual(farScroll.offset(at: farScroll.start), 0)
+        XCTAssertEqual(farFlash.opacity(at: farFlash.start + LoomRevealMotion.duration * 0.5), 0)
+        XCTAssertEqual(try XCTUnwrap(farFlash.opacity(at: farFlash.start + LoomRevealMotion.duration + 0.5)), LoomRevealMotion.flashOpacity, accuracy: 1e-4)
+
+        screen.apply(ScrollStep(targetID: "wheel", axis: .vertical, newOffset: Double(scroll.scrollOffset.y - 10), consumed: -10), to: scroll)
+        XCTAssertNil(painter.pulses.revealScroll(for: scroll))
+        XCTAssertNil(painter.pulses.flash(for: row30))
+    }
+
     func testTheRowTheHostKeepsForScreenReadersIsShownBeforeItIsPressed() throws {
         let source = """
         ScrollView {
