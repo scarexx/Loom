@@ -131,6 +131,7 @@ final class TestRenderWindow: LoomRenderWindow {
     var wake: Double?
     var redraws = 0
     var offers: [String] = []
+    var cursors: [UInt32] = []
     var announcements = Announcements()
     var shown: [Screen] { [screen].compactMap { $0 } }
     var stage: DesktopStage? { nil }
@@ -147,6 +148,7 @@ final class TestRenderWindow: LoomRenderWindow {
     func redraw() { redraws += 1 }
     func wake(after seconds: Double) { wake = seconds }
     func retitle(_ title: String) {}
+    func show(cursor: UInt32) { cursors.append(cursor) }
     func dragFiles(_ paths: [String], from screen: Screen, picture: () -> (FlightPicture, CGRect)?) -> Bool { false }
     func dragText(_ text: String) { offers.append(text) }
 }
